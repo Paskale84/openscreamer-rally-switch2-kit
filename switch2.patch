@@ -1,0 +1,2259 @@
+diff --git a/port/CMakeLists.txt b/port/CMakeLists.txt
+index 8aa2493..b9b0612 100644
+--- a/port/CMakeLists.txt
++++ b/port/CMakeLists.txt
+@@ -219,6 +219,15 @@ if(OS_LIBRETRO)
+              --core $<TARGET_FILE:openscreamer> --work ${CMAKE_CURRENT_BINARY_DIR}/state_check)
+     set_tests_properties(states PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
+   endif()
++elseif(NINTENDO_SWITCH2)
++  # The program as an archive, so that the linker script can keep its statics together
++  # (src/host/port.c puts them back between the game's parts); the .nro is made of it at the end.
++  set(SDL2_INCLUDE_DIRS ${SDL2_STATIC_INCLUDE_DIRS})
++  set(SDL2_LIBRARIES "")
++  list(REMOVE_ITEM OS_SOURCES src/host/sdl/thread.c)
++  list(APPEND OS_SOURCES src/host/switch2/thread.c)
++  add_library(openscreamer STATIC ${OS_SOURCES})
++  target_compile_options(openscreamer PRIVATE -fno-common)
+ else()
+   add_executable(openscreamer ${OS_SOURCES})
+ endif()
+@@ -279,6 +288,9 @@ add_executable(openscreamer-pack ${OS_PACK_SOURCES})
+ target_include_directories(openscreamer-pack PRIVATE src ${OS_DISC_INCLUDES})
+ target_link_libraries(openscreamer-pack PRIVATE ${OS_DISC_LIBS})
+ target_compile_options(openscreamer-pack PRIVATE -Wall -Wextra)
++if(NINTENDO_SWITCH2)
++  set_target_properties(openscreamer-pack PROPERTIES EXCLUDE_FROM_ALL ON)
++endif()
+ 
+ # headers are named by their path from src: "screamerrally/sr_sim.h"
+ target_include_directories(openscreamer PRIVATE src ${SDL2_INCLUDE_DIRS} ${CMAKE_CURRENT_BINARY_DIR})
+@@ -290,7 +302,13 @@ target_compile_definitions(openscreamer PRIVATE OS_HOST_MESSAGES)
+ # Optional native Glide service, the program's and the Libretro core's alike. Its C boundary owns no
+ # SDL or frontend state, and its graphics context is its own.
+ option(OS_3DFX "Build Screamer 2's native Glide GPU renderers" ${APPLE})
+-if(OS_3DFX AND APPLE)
++if(NINTENDO_SWITCH2)
++  # 3Dfx drawn by Vulkan, on the presenter's device (src/host/switch2/vkshow.c), or by the CPU
++  target_sources(openscreamer PRIVATE src/common/glide/render_3dfx.c src/common/glide/glide_material.c src/screamerrally/sr_draw_glide.c
++    src/screamer2/s2_draw_glide.c src/common/glide/glide_gpu.c src/common/glide/glide_soft.c src/common/glide/glide_vulkan.c
++    src/common/glide/glide_vk_load.c src/common/glide/logo.c)
++  target_compile_definitions(openscreamer PRIVATE OS_NATIVE_GLIDE=1 OS_GPU_VULKAN=1 OS_GPU_NO_OPENGL=1)
++elseif(OS_3DFX AND APPLE)
+   # Metal is the program's alone: the core is for other systems too, and draws in the frontend's OpenGL or Vulkan.
+   if(NOT OS_LIBRETRO)
+     enable_language(OBJC)
+@@ -501,3 +519,42 @@ if(OS_PLATFORM_TESTS AND APPLE)
+     endif()
+   endif()
+ endif()
++
++if(NINTENDO_SWITCH2)
++  # SWITCH 2 (kaiHEN): the .nro
++  file(READ ${NX_ROOT}/switch.ld LD)
++  set(D "*(.data .data.* .gnu.linkonce.d.*)")
++  set(B "*(.bss .bss.* .gnu.linkonce.b.*)")
++  string(FIND "${LD}" "${D}" AT_D)
++  string(FIND "${LD}" "${B}" AT_B)
++  if(AT_D EQUAL -1 OR AT_B EQUAL -1)
++    message(FATAL_ERROR "switch.ld has changed: update port/CMakeLists.txt")
++  endif()
++  string(REPLACE "${D}" ". = ALIGN(16);\n\t\t__start_osdata = .;\n\t\t*libopenscreamer.a:*(.data .data.*)\n\t\t__stop_osdata = .;\n\t\t${D}" LD "${LD}")
++  string(REPLACE "${B}" ". = ALIGN(16);\n\t\t__start_osbss = .;\n\t\t*libopenscreamer.a:*(.bss .bss.*)\n\t\t. = ALIGN(16);\n\t\t__stop_osbss = .;\n\t\t${B}" LD "${LD}")
++  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/os.ld "${LD}")
++  file(READ ${NX_ROOT}/switch.specs SPECS)
++  string(REGEX REPLACE "-T [^ ]*switch\\.ld" "-T ${CMAKE_CURRENT_BINARY_DIR}/os.ld" SPECS2 "${SPECS}")
++  string(REGEX REPLACE "-T %:getenv\\([^)]*switch\\.ld\\)" "-T ${CMAKE_CURRENT_BINARY_DIR}/os.ld" SPECS2 "${SPECS2}")
++  if(SPECS2 STREQUAL SPECS)
++    message(FATAL_ERROR "switch.specs has changed: update port/CMakeLists.txt")
++  endif()
++  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/os.specs "${SPECS2}")
++  string(REGEX REPLACE "-specs=[^ ]*switch\\.specs" "-specs=${CMAKE_CURRENT_BINARY_DIR}/os.specs" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
++  if(NOT CMAKE_EXE_LINKER_FLAGS MATCHES "os\\.specs")
++    message(FATAL_ERROR "no switch.specs in the linker flags: ${CMAKE_EXE_LINKER_FLAGS}")
++  endif()
++  # the presenter: a library of its own, whose statics (the device, the screen) stay
++  add_library(vkshow STATIC src/host/switch2/vkshow.c src/host/switch2/split.c)
++  target_include_directories(vkshow PRIVATE src ${SDL2_STATIC_INCLUDE_DIRS})
++  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/stub.c "typedef int os_stub;\n")
++  add_executable(openscreamer-rally ${CMAKE_CURRENT_BINARY_DIR}/stub.c)
++  target_link_directories(openscreamer-rally PRIVATE ${SDL2_STATIC_LIBRARY_DIRS})
++  target_link_libraries(openscreamer-rally PRIVATE -Wl,--whole-archive openscreamer -Wl,--no-whole-archive vkshow ${OS_DISC_LIBS} ${SDL2_STATIC_LDFLAGS} m)
++  nx_generate_nacp(openscreamer-rally.nacp NAME "OpenScreamer Rally" AUTHOR "Paskale84 & Claude - thanks Zer0one, ItsDanik, ouncebrew" VERSION "0.3.0")
++  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../switch2/icon.jpg)
++    nx_create_nro(openscreamer-rally NACP openscreamer-rally.nacp ICON ${CMAKE_CURRENT_SOURCE_DIR}/../switch2/icon.jpg)
++  else()
++    nx_create_nro(openscreamer-rally NACP openscreamer-rally.nacp)
++  endif()
++endif()
+diff --git a/port/src/common/glide/glide_compose_spv.h b/port/src/common/glide/glide_compose_spv.h
+new file mode 100644
+index 0000000..c8422d6
+--- /dev/null
++++ b/port/src/common/glide/glide_compose_spv.h
+@@ -0,0 +1,131 @@
++	// 1115.1.0
++	 #pragma once
++const uint32_t os_compose_spv[] = {
++	0x07230203,0x00010000,0x0008000b,0x000000a6,0x00000000,0x00020011,0x00000001,0x0006000b,
++	0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
++	0x0006000f,0x00000005,0x00000004,0x6e69616d,0x00000000,0x00000025,0x00060010,0x00000004,
++	0x00000011,0x00000010,0x00000008,0x00000001,0x00030003,0x00000002,0x000001c2,0x00040005,
++	0x00000004,0x6e69616d,0x00000000,0x00040005,0x0000000c,0x28626772,0x003b3175,0x00030005,
++	0x0000000b,0x00000063,0x00030005,0x00000022,0x00007461,0x00080005,0x00000025,0x475f6c67,
++	0x61626f6c,0x766e496c,0x7461636f,0x496e6f69,0x00000044,0x00030005,0x0000002d,0x00000050,
++	0x00050006,0x0000002d,0x00000000,0x74646977,0x00000068,0x00050006,0x0000002d,0x00000001,
++	0x67696568,0x00007468,0x00040006,0x0000002d,0x00000002,0x00006f6c,0x00040006,0x0000002d,
++	0x00000003,0x00006968,0x00030005,0x0000002f,0x00006370,0x00040005,0x00000045,0x65726568,
++	0x00000000,0x00030005,0x0000004f,0x00000063,0x00040005,0x00000051,0x7265764f,0x00000000,
++	0x00050006,0x00000051,0x00000000,0x7265766f,0x00000000,0x00030005,0x00000053,0x00000000,
++	0x00040005,0x00000066,0x656e6946,0x00000000,0x00050006,0x00000066,0x00000000,0x656e6966,
++	0x00000000,0x00030005,0x00000068,0x00000000,0x00030005,0x0000007d,0x00000076,0x00040005,
++	0x0000007e,0x61726170,0x0000006d,0x00040005,0x00000082,0x61726170,0x0000006d,0x00040005,
++	0x00000086,0x61726170,0x0000006d,0x00030005,0x0000009c,0x0074754f,0x00050006,0x0000009c,
++	0x00000000,0x7074756f,0x00000000,0x00030005,0x0000009e,0x00000000,0x00040047,0x00000025,
++	0x0000000b,0x0000001c,0x00030047,0x0000002d,0x00000002,0x00050048,0x0000002d,0x00000000,
++	0x00000023,0x00000000,0x00050048,0x0000002d,0x00000001,0x00000023,0x00000004,0x00050048,
++	0x0000002d,0x00000002,0x00000023,0x00000008,0x00050048,0x0000002d,0x00000003,0x00000023,
++	0x0000000c,0x00040047,0x00000050,0x00000006,0x00000004,0x00030047,0x00000051,0x00000003,
++	0x00040048,0x00000051,0x00000000,0x00000018,0x00050048,0x00000051,0x00000000,0x00000023,
++	0x00000000,0x00030047,0x00000053,0x00000018,0x00040047,0x00000053,0x00000021,0x00000001,
++	0x00040047,0x00000053,0x00000022,0x00000000,0x00040047,0x00000065,0x00000006,0x00000004,
++	0x00030047,0x00000066,0x00000003,0x00040048,0x00000066,0x00000000,0x00000018,0x00050048,
++	0x00000066,0x00000000,0x00000023,0x00000000,0x00030047,0x00000068,0x00000018,0x00040047,
++	0x00000068,0x00000021,0x00000000,0x00040047,0x00000068,0x00000022,0x00000000,0x00040047,
++	0x0000009b,0x00000006,0x00000004,0x00030047,0x0000009c,0x00000003,0x00040048,0x0000009c,
++	0x00000000,0x00000019,0x00050048,0x0000009c,0x00000000,0x00000023,0x00000000,0x00030047,
++	0x0000009e,0x00000019,0x00040047,0x0000009e,0x00000021,0x00000002,0x00040047,0x0000009e,
++	0x00000022,0x00000000,0x00040047,0x000000a5,0x0000000b,0x00000019,0x00020013,0x00000002,
++	0x00030021,0x00000003,0x00000002,0x00040015,0x00000006,0x00000020,0x00000000,0x00040020,
++	0x00000007,0x00000007,0x00000006,0x00030016,0x00000008,0x00000020,0x00040017,0x00000009,
++	0x00000008,0x00000003,0x00040021,0x0000000a,0x00000009,0x00000007,0x00040015,0x0000000f,
++	0x00000020,0x00000001,0x0004002b,0x0000000f,0x00000010,0x00000010,0x0004002b,0x00000006,
++	0x00000012,0x000000ff,0x0004002b,0x0000000f,0x00000016,0x00000008,0x00040017,0x00000020,
++	0x00000006,0x00000002,0x00040020,0x00000021,0x00000007,0x00000020,0x00040017,0x00000023,
++	0x00000006,0x00000003,0x00040020,0x00000024,0x00000001,0x00000023,0x0004003b,0x00000024,
++	0x00000025,0x00000001,0x00020014,0x00000028,0x0004002b,0x00000006,0x00000029,0x00000000,
++	0x0004002b,0x00000006,0x0000002c,0x00000002,0x0006001e,0x0000002d,0x00000006,0x00000006,
++	0x00000006,0x00000006,0x00040020,0x0000002e,0x00000009,0x0000002d,0x0004003b,0x0000002e,
++	0x0000002f,0x00000009,0x0004002b,0x0000000f,0x00000030,0x00000000,0x00040020,0x00000031,
++	0x00000009,0x00000006,0x0004002b,0x00000006,0x00000039,0x00000001,0x0004002b,0x0000000f,
++	0x0000003c,0x00000001,0x0003001d,0x00000050,0x00000006,0x0003001e,0x00000051,0x00000050,
++	0x00040020,0x00000052,0x00000002,0x00000051,0x0004003b,0x00000052,0x00000053,0x00000002,
++	0x00040020,0x0000005e,0x00000002,0x00000006,0x0003001d,0x00000065,0x00000006,0x0003001e,
++	0x00000066,0x00000065,0x00040020,0x00000067,0x00000002,0x00000066,0x0004003b,0x00000067,
++	0x00000068,0x00000002,0x0004002b,0x0000000f,0x0000006c,0x00000002,0x0004002b,0x00000006,
++	0x0000006f,0xff000000,0x0004002b,0x0000000f,0x00000074,0x00000003,0x0004002b,0x00000006,
++	0x00000077,0xffffffff,0x00040020,0x0000007c,0x00000007,0x00000023,0x0004002b,0x00000008,
++	0x00000089,0x437f0000,0x0004002b,0x00000008,0x0000008d,0x3f000000,0x0003001d,0x0000009b,
++	0x00000006,0x0003001e,0x0000009c,0x0000009b,0x00040020,0x0000009d,0x00000002,0x0000009c,
++	0x0004003b,0x0000009d,0x0000009e,0x00000002,0x0004002b,0x00000006,0x000000a3,0x00000010,
++	0x0004002b,0x00000006,0x000000a4,0x00000008,0x0006002c,0x00000023,0x000000a5,0x000000a3,
++	0x000000a4,0x00000039,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,
++	0x00000005,0x0004003b,0x00000021,0x00000022,0x00000007,0x0004003b,0x00000007,0x00000045,
++	0x00000007,0x0004003b,0x00000007,0x0000004f,0x00000007,0x0004003b,0x0000007c,0x0000007d,
++	0x00000007,0x0004003b,0x00000007,0x0000007e,0x00000007,0x0004003b,0x00000007,0x00000082,
++	0x00000007,0x0004003b,0x00000007,0x00000086,0x00000007,0x0004003d,0x00000023,0x00000026,
++	0x00000025,0x0007004f,0x00000020,0x00000027,0x00000026,0x00000026,0x00000000,0x00000001,
++	0x0003003e,0x00000022,0x00000027,0x00050041,0x00000007,0x0000002a,0x00000022,0x00000029,
++	0x0004003d,0x00000006,0x0000002b,0x0000002a,0x00050041,0x00000031,0x00000032,0x0000002f,
++	0x00000030,0x0004003d,0x00000006,0x00000033,0x00000032,0x00050084,0x00000006,0x00000034,
++	0x0000002c,0x00000033,0x000500ae,0x00000028,0x00000035,0x0000002b,0x00000034,0x000400a8,
++	0x00000028,0x00000036,0x00000035,0x000300f7,0x00000038,0x00000000,0x000400fa,0x00000036,
++	0x00000037,0x00000038,0x000200f8,0x00000037,0x00050041,0x00000007,0x0000003a,0x00000022,
++	0x00000039,0x0004003d,0x00000006,0x0000003b,0x0000003a,0x00050041,0x00000031,0x0000003d,
++	0x0000002f,0x0000003c,0x0004003d,0x00000006,0x0000003e,0x0000003d,0x00050084,0x00000006,
++	0x0000003f,0x0000002c,0x0000003e,0x000500ae,0x00000028,0x00000040,0x0000003b,0x0000003f,
++	0x000200f9,0x00000038,0x000200f8,0x00000038,0x000700f5,0x00000028,0x00000041,0x00000035,
++	0x00000005,0x00000040,0x00000037,0x000300f7,0x00000043,0x00000000,0x000400fa,0x00000041,
++	0x00000042,0x00000043,0x000200f8,0x00000042,0x000100fd,0x000200f8,0x00000043,0x00050041,
++	0x00000007,0x00000046,0x00000022,0x00000039,0x0004003d,0x00000006,0x00000047,0x00000046,
++	0x00050084,0x00000006,0x00000048,0x00000047,0x0000002c,0x00050041,0x00000031,0x00000049,
++	0x0000002f,0x00000030,0x0004003d,0x00000006,0x0000004a,0x00000049,0x00050084,0x00000006,
++	0x0000004b,0x00000048,0x0000004a,0x00050041,0x00000007,0x0000004c,0x00000022,0x00000029,
++	0x0004003d,0x00000006,0x0000004d,0x0000004c,0x00050080,0x00000006,0x0000004e,0x0000004b,
++	0x0000004d,0x0003003e,0x00000045,0x0000004e,0x00050041,0x00000007,0x00000054,0x00000022,
++	0x00000039,0x0004003d,0x00000006,0x00000055,0x00000054,0x000500c2,0x00000006,0x00000056,
++	0x00000055,0x0000003c,0x00050041,0x00000031,0x00000057,0x0000002f,0x00000030,0x0004003d,
++	0x00000006,0x00000058,0x00000057,0x00050084,0x00000006,0x00000059,0x00000056,0x00000058,
++	0x00050041,0x00000007,0x0000005a,0x00000022,0x00000029,0x0004003d,0x00000006,0x0000005b,
++	0x0000005a,0x000500c2,0x00000006,0x0000005c,0x0000005b,0x0000003c,0x00050080,0x00000006,
++	0x0000005d,0x00000059,0x0000005c,0x00060041,0x0000005e,0x0000005f,0x00000053,0x00000030,
++	0x0000005d,0x0004003d,0x00000006,0x00000060,0x0000005f,0x0003003e,0x0000004f,0x00000060,
++	0x0004003d,0x00000006,0x00000061,0x0000004f,0x000500aa,0x00000028,0x00000062,0x00000061,
++	0x00000029,0x000300f7,0x00000064,0x00000000,0x000400fa,0x00000062,0x00000063,0x00000064,
++	0x000200f8,0x00000063,0x0004003d,0x00000006,0x00000069,0x00000045,0x00060041,0x0000005e,
++	0x0000006a,0x00000068,0x00000030,0x00000069,0x0004003d,0x00000006,0x0000006b,0x0000006a,
++	0x0003003e,0x0000004f,0x0000006b,0x00050041,0x00000031,0x0000006d,0x0000002f,0x0000006c,
++	0x0004003d,0x00000006,0x0000006e,0x0000006d,0x000500ab,0x00000028,0x00000070,0x0000006e,
++	0x0000006f,0x000400a8,0x00000028,0x00000071,0x00000070,0x000300f7,0x00000073,0x00000000,
++	0x000400fa,0x00000071,0x00000072,0x00000073,0x000200f8,0x00000072,0x00050041,0x00000031,
++	0x00000075,0x0000002f,0x00000074,0x0004003d,0x00000006,0x00000076,0x00000075,0x000500ab,
++	0x00000028,0x00000078,0x00000076,0x00000077,0x000200f9,0x00000073,0x000200f8,0x00000073,
++	0x000700f5,0x00000028,0x00000079,0x00000070,0x00000063,0x00000078,0x00000072,0x000300f7,
++	0x0000007b,0x00000000,0x000400fa,0x00000079,0x0000007a,0x0000007b,0x000200f8,0x0000007a,
++	0x00050041,0x00000031,0x0000007f,0x0000002f,0x0000006c,0x0004003d,0x00000006,0x00000080,
++	0x0000007f,0x0003003e,0x0000007e,0x00000080,0x00050039,0x00000009,0x00000081,0x0000000c,
++	0x0000007e,0x00050041,0x00000031,0x00000083,0x0000002f,0x00000074,0x0004003d,0x00000006,
++	0x00000084,0x00000083,0x0003003e,0x00000082,0x00000084,0x00050039,0x00000009,0x00000085,
++	0x0000000c,0x00000082,0x0004003d,0x00000006,0x00000087,0x0000004f,0x0003003e,0x00000086,
++	0x00000087,0x00050039,0x00000009,0x00000088,0x0000000c,0x00000086,0x00060050,0x00000009,
++	0x0000008a,0x00000089,0x00000089,0x00000089,0x00050088,0x00000009,0x0000008b,0x00000088,
++	0x0000008a,0x0008000c,0x00000009,0x0000008c,0x00000001,0x0000002e,0x00000081,0x00000085,
++	0x0000008b,0x00060050,0x00000009,0x0000008e,0x0000008d,0x0000008d,0x0000008d,0x00050081,
++	0x00000009,0x0000008f,0x0000008c,0x0000008e,0x0004006d,0x00000023,0x00000090,0x0000008f,
++	0x0003003e,0x0000007d,0x00000090,0x00050041,0x00000007,0x00000091,0x0000007d,0x00000029,
++	0x0004003d,0x00000006,0x00000092,0x00000091,0x000500c4,0x00000006,0x00000093,0x00000092,
++	0x00000010,0x00050041,0x00000007,0x00000094,0x0000007d,0x00000039,0x0004003d,0x00000006,
++	0x00000095,0x00000094,0x000500c4,0x00000006,0x00000096,0x00000095,0x00000016,0x000500c5,
++	0x00000006,0x00000097,0x00000093,0x00000096,0x00050041,0x00000007,0x00000098,0x0000007d,
++	0x0000002c,0x0004003d,0x00000006,0x00000099,0x00000098,0x000500c5,0x00000006,0x0000009a,
++	0x00000097,0x00000099,0x0003003e,0x0000004f,0x0000009a,0x000200f9,0x0000007b,0x000200f8,
++	0x0000007b,0x000200f9,0x00000064,0x000200f8,0x00000064,0x0004003d,0x00000006,0x0000009f,
++	0x00000045,0x0004003d,0x00000006,0x000000a0,0x0000004f,0x000500c5,0x00000006,0x000000a1,
++	0x000000a0,0x0000006f,0x00060041,0x0000005e,0x000000a2,0x0000009e,0x00000030,0x0000009f,
++	0x0003003e,0x000000a2,0x000000a1,0x000100fd,0x00010038,0x00050036,0x00000009,0x0000000c,
++	0x00000000,0x0000000a,0x00030037,0x00000007,0x0000000b,0x000200f8,0x0000000d,0x0004003d,
++	0x00000006,0x0000000e,0x0000000b,0x000500c2,0x00000006,0x00000011,0x0000000e,0x00000010,
++	0x000500c7,0x00000006,0x00000013,0x00000011,0x00000012,0x00040070,0x00000008,0x00000014,
++	0x00000013,0x0004003d,0x00000006,0x00000015,0x0000000b,0x000500c2,0x00000006,0x00000017,
++	0x00000015,0x00000016,0x000500c7,0x00000006,0x00000018,0x00000017,0x00000012,0x00040070,
++	0x00000008,0x00000019,0x00000018,0x0004003d,0x00000006,0x0000001a,0x0000000b,0x000500c7,
++	0x00000006,0x0000001b,0x0000001a,0x00000012,0x00040070,0x00000008,0x0000001c,0x0000001b,
++	0x00060050,0x00000009,0x0000001d,0x00000014,0x00000019,0x0000001c,0x000200fe,0x0000001d,
++	0x00010038
++};
+diff --git a/port/src/common/glide/glide_gpu.c b/port/src/common/glide/glide_gpu.c
+index 4ebda19..4997acf 100644
+--- a/port/src/common/glide/glide_gpu.c
++++ b/port/src/common/glide/glide_gpu.c
+@@ -11,6 +11,14 @@
+ #ifndef OS_GPU_VULKAN
+ #define OS_GPU_VULKAN 0
+ #endif
++/* OS_GPU_NO_OPENGL (Switch 2): Vulkan and the CPU's card alone */
++#ifdef OS_GPU_NO_OPENGL
++#define OS_GPU_OPENGL 0
++#define IF_OPENGL(it,other) (other)
++#else
++#define OS_GPU_OPENGL 1
++#define IF_OPENGL(it,other) (it)
++#endif
+ struct os_glide_gpu { int backend; void *context; };
+ #if OS_GPU_METAL
+ #define IF_METAL(it,other) (g->backend==OS_BACKEND_METAL ? (it) : (other))
+@@ -22,20 +30,20 @@ struct os_glide_gpu { int backend; void *context; };
+ #else
+ #define IF_VULKAN(it,other) (other)
+ #endif
+-#define CHOOSE(gl,soft,metal,vk) IF_METAL(metal,IF_VULKAN(vk,g->backend==OS_BACKEND_CPU ? (soft) : (gl)))
++#define CHOOSE(gl,soft,metal,vk) IF_METAL(metal,IF_VULKAN(vk,IF_OPENGL(g->backend==OS_BACKEND_CPU ? (soft) : (gl),soft)))
+ int os_gpu_backend_available(int backend)
+ {
+-    return backend == OS_BACKEND_DEFAULT || backend == OS_BACKEND_OPENGL || backend == OS_BACKEND_CPU || (OS_GPU_METAL && backend == OS_BACKEND_METAL) ||
++    return backend == OS_BACKEND_DEFAULT || (OS_GPU_OPENGL && backend == OS_BACKEND_OPENGL) || backend == OS_BACKEND_CPU || (OS_GPU_METAL && backend == OS_BACKEND_METAL) ||
+            (OS_GPU_VULKAN && backend == OS_BACKEND_VULKAN);
+ }
+ const char *os_gpu_backend_name(int backend)
+-{ return backend == OS_BACKEND_CPU ? "CPU" : backend == OS_BACKEND_VULKAN ? "Vulkan" : backend == OS_BACKEND_OPENGL || !OS_GPU_METAL ? "OpenGL" : "Metal"; }
++{ return backend == OS_BACKEND_CPU ? "CPU" : backend == OS_BACKEND_VULKAN ? "Vulkan" : !OS_GPU_OPENGL ? "Vulkan" : backend == OS_BACKEND_OPENGL || !OS_GPU_METAL ? "OpenGL" : "Metal"; }
+ os_glide_gpu *os_glide_gpu_open_backend(int backend,unsigned w,unsigned h,char *error,size_t n)
+ {
+     if (!os_gpu_backend_available(backend)) { if(error && n)snprintf(error,n,"unknown GPU backend");return NULL; }
+     os_glide_gpu *g=calloc(1,sizeof *g);
+     if(!g)return NULL;
+-    g->backend=backend!=OS_BACKEND_DEFAULT?backend:OS_GPU_METAL?OS_BACKEND_METAL:OS_BACKEND_OPENGL;
++    g->backend=backend!=OS_BACKEND_DEFAULT?backend:OS_GPU_METAL?OS_BACKEND_METAL:OS_GPU_OPENGL?OS_BACKEND_OPENGL:OS_BACKEND_VULKAN;
+     g->context=CHOOSE((void *)os_glide_gl_open(w,h,error,n),(void *)os_glide_soft_open(w,h,error,n),(void *)os_glide_metal_open(w,h,error,n),(void *)os_glide_vk_open(w,h,error,n));
+     if(!g->context){free(g);return NULL;}
+     return g;
+diff --git a/port/src/common/glide/glide_gpu.h b/port/src/common/glide/glide_gpu.h
+index 5f71d59..d3db437 100644
+--- a/port/src/common/glide/glide_gpu.h
++++ b/port/src/common/glide/glide_gpu.h
+@@ -46,3 +46,17 @@ int os_glide_gpu_defer_begin(os_glide_gpu *gpu);
+ int os_glide_gpu_defer_submit(os_glide_gpu *gpu,const void *bgra,size_t bytes);
+ int os_glide_gpu_defer_cancel(os_glide_gpu *gpu);
+ void os_glide_gpu_close(os_glide_gpu *gpu);
++
++/* THE FINER PICTURE of a card that draws two by two pixels for each the game counts (Vulkan, where the
++ * host asks for it).  The last one read stays in the card's memory; `low` is what the game was given for
++ * it, RGB565.  Where the game's picture is still `low`, the fine one can be shown in its place:
++ * os_glide_fine_over has room for width x height pixels, 0 where the scene is to be seen and else the
++ * game's own as they are shown (write only: slow to read), and os_glide_fine_show puts the two together
++ * into the host's picture, the scene through a fade (what black and white become): 0, done.
++ * os_glide_fine 0: there is none.  On hold (rows > 0: a picture beside the scene's, as the mirror's)
++ * a read leaves it, and gives the first `rows` rows alone. */
++typedef struct { const uint16_t *low; unsigned width,height,scale; } os_glide_fine_picture;
++int  os_glide_fine(os_glide_fine_picture *f);
++void os_glide_fine_hold(int rows);
++uint32_t *os_glide_fine_over(void);
++int  os_glide_fine_show(uint32_t black,uint32_t white);
+diff --git a/port/src/common/glide/glide_vk_host.h b/port/src/common/glide/glide_vk_host.h
+index e57830e..bde2a58 100644
+--- a/port/src/common/glide/glide_vk_host.h
++++ b/port/src/common/glide/glide_vk_host.h
+@@ -18,7 +18,8 @@
+     X(CreateSampler) X(CreateShaderModule) X(DestroyBuffer) X(DestroyCommandPool) X(DestroyDescriptorPool) \
+     X(DestroyDescriptorSetLayout) X(DestroyFence) X(DestroyFramebuffer) X(DestroyImage) X(DestroyImageView) \
+     X(DestroyPipeline) X(DestroyPipelineLayout) X(DestroyRenderPass) X(DestroySampler) X(DestroyShaderModule) \
+-    X(EndCommandBuffer) X(FreeMemory) X(GetBufferMemoryRequirements) X(GetImageMemoryRequirements) X(MapMemory) \
++    X(EndCommandBuffer) X(FreeMemory) X(GetBufferMemoryRequirements) X(GetImageMemoryRequirements) X(MapMemory) X(InvalidateMappedMemoryRanges) \
++    X(CmdBlitImage) X(CmdDispatch) X(CmdPushConstants) X(CreateComputePipelines) \
+     X(QueueSubmit) X(QueueWaitIdle) X(ResetCommandBuffer) X(ResetDescriptorPool) X(ResetFences) X(UnmapMemory) X(UpdateDescriptorSets) \
+     X(WaitForFences)
+ typedef struct {
+@@ -39,6 +40,12 @@ int os_vk_memory(const os_vk *vk, uint32_t bits, VkMemoryPropertyFlags wanted, V
+ typedef struct { VkBuffer buffer; VkDeviceMemory memory; void *data; } os_vk_buffer;
+ typedef struct { VkImage image; VkDeviceMemory memory; VkImageView view; VkImageViewCreateInfo view_info; } os_vk_image;
+ int  os_vk_buffer_make(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags liked);
++/* one the processor reads, in memory its cache may keep, whether or not that is coherent (on some
++   chips only the other kind is cached): os_vk_buffer_seen before each reading of what the queue wrote */
++int  os_vk_buffer_make_read(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage);
++/* ... and one that only the card uses: not mapped */
++int  os_vk_buffer_make_local(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage);
++int  os_vk_buffer_seen(const os_vk *vk, const os_vk_buffer *b);
+ void os_vk_buffer_free(const os_vk *vk, os_vk_buffer *b);
+ int  os_vk_image_make(const os_vk *vk, os_vk_image *i, VkFormat format, unsigned width, unsigned height, unsigned levels,
+                       VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImageCreateFlags flags);
+diff --git a/port/src/common/glide/glide_vk_load.c b/port/src/common/glide/glide_vk_load.c
+index 7bab41c..17b1d36 100644
+--- a/port/src/common/glide/glide_vk_load.c
++++ b/port/src/common/glide/glide_vk_load.c
+@@ -15,6 +15,13 @@ int os_vk_load(os_vk *vk, VkInstance instance, PFN_vkGetInstanceProcAddr of_inst
+ int os_vk_memory(const os_vk *vk, uint32_t bits, VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags liked)
+ {
+     int found = -1;
++    /* what only the card uses: memory the processor cannot see, if there is such -- where both share one
++       memory (Switch 2) the card's own cache does not keep the other kind */
++    if (!(wanted & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++        for (uint32_t i = 0; i < vk->memory.memoryTypeCount; i++) {
++            const VkMemoryPropertyFlags has = vk->memory.memoryTypes[i].propertyFlags;
++            if (bits >> i & 1 && (has & (wanted | liked)) == (wanted | liked) && !(has & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) return (int)i;
++        }
+     for (uint32_t i = vk->memory.memoryTypeCount; i-- > 0;) {
+         const VkMemoryPropertyFlags has = vk->memory.memoryTypes[i].propertyFlags;
+         if (!(bits >> i & 1) || (has & wanted) != wanted) continue;
+@@ -29,20 +36,47 @@ static int allot(const os_vk *vk, const VkMemoryRequirements *needs, VkMemoryPro
+     const VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = needs->size, .memoryTypeIndex = (uint32_t)kind };
+     return kind < 0 || vk->AllocateMemory(vk->device, &info, NULL, memory) ? -1 : 0;
+ }
+-int os_vk_buffer_make(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags liked)
++static int buffer_make(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags liked)
+ {
+     const VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage };
+     VkMemoryRequirements needs;
+     memset(b, 0, sizeof *b);
+     if (vk->CreateBuffer(vk->device, &info, NULL, &b->buffer)) return -1;
+     vk->GetBufferMemoryRequirements(vk->device, b->buffer, &needs);
+-    if (allot(vk, &needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, liked, &b->memory) ||
++    if (allot(vk, &needs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | wanted, liked, &b->memory) ||
+         vk->BindBufferMemory(vk->device, b->buffer, b->memory, 0) || vk->MapMemory(vk->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->data)) {
+         os_vk_buffer_free(vk, b);
+         return -1;
+     }
+     return 0;
+ }
++int os_vk_buffer_make(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags liked)
++{
++    return buffer_make(vk, b, size, usage, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, liked);
++}
++int os_vk_buffer_make_read(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage)
++{
++    if (!buffer_make(vk, b, size, usage, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return 0;
++    return buffer_make(vk, b, size, usage, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
++}
++int os_vk_buffer_make_local(const os_vk *vk, os_vk_buffer *b, VkDeviceSize size, VkBufferUsageFlags usage)
++{
++    const VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage };
++    VkMemoryRequirements needs;
++    memset(b, 0, sizeof *b);
++    if (vk->CreateBuffer(vk->device, &info, NULL, &b->buffer)) return -1;
++    vk->GetBufferMemoryRequirements(vk->device, b->buffer, &needs);
++    if (allot(vk, &needs, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b->memory) || vk->BindBufferMemory(vk->device, b->buffer, b->memory, 0)) {
++        os_vk_buffer_free(vk, b);
++        return -1;
++    }
++    return 0;
++}
++int os_vk_buffer_seen(const os_vk *vk, const os_vk_buffer *b)
++{
++    const VkMappedMemoryRange all = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->memory, .size = VK_WHOLE_SIZE };
++    return vk->InvalidateMappedMemoryRanges(vk->device, 1, &all) ? -1 : 0;
++}
+ void os_vk_buffer_free(const os_vk *vk, os_vk_buffer *b)
+ {
+     if (b->data) vk->UnmapMemory(vk->device, b->memory);
+diff --git a/port/src/common/glide/glide_vulkan.c b/port/src/common/glide/glide_vulkan.c
+index 896cc05..7f5e5f5 100644
+--- a/port/src/common/glide/glide_vulkan.c
++++ b/port/src/common/glide/glide_vulkan.c
+@@ -12,8 +12,10 @@
+ #include <string.h>
+ #include "common/glide/glide_footprint.h"
+ #include "common/glide/glide_gpu_internal.h"
++#include "engine/render_format.h"
+ #include "host/message.h"
+ #include "common/glide/glide_vk_shaders.h"
++#include "common/glide/glide_compose_spv.h"
+ _Static_assert(sizeof(os_glide_state)==448,"Glide state ABI");
+ _Static_assert(sizeof(os_glide_vertex)==48,"Glide vertex ABI");
+ enum { TEX_SLOTS=128, BATCH_VERTICES=4096, MAX_PENDING=128, MAX_SETS=2048, MAX_PIPELINES=256, STORE=8<<20 };
+@@ -34,7 +36,11 @@ struct os_glide_vk {
+     const os_vk *vk;                        /* the device, for this use alone */
+     unsigned width,height;
+     os_vk_image color[2],depth; VkFramebuffer frame[2]; VkFormat depth_format;
+-    os_vk_buffer store,back; VkDeviceSize used;
++    unsigned scale;                         /* the card's pixels to a pixel of the game's, across and down */
++    os_vk_image small;                      /* scale 2: the scene at the game's size, made by the card */
++    os_vk_buffer whole,mixed;               /* ... the scene as it was last read; that with the game's drawing over it */
++    VkDescriptorSetLayout mix_set; VkPipelineLayout mix_layout; VkPipeline mix; VkDescriptorPool mix_pool; VkDescriptorSet mix_sets[8]; unsigned mix_next;
++    os_vk_buffer store,back,aside; VkDeviceSize used,room; uint16_t *low;
+     VkCommandPool commands; VkCommandBuffer cmd; VkFence fence;
+     int writing,drawing;                    /* the command buffer is begun; the pass is */
+     VkRenderPass pass; VkDescriptorSetLayout set_layout; VkPipelineLayout layout; VkDescriptorPool sets; unsigned sets_used;
+@@ -47,6 +53,45 @@ struct os_glide_vk {
+     struct vk_texture *replay_texture;
+     size_t deferred_bytes; struct deferred_vk *first,*last;
+ };
++/*
++ * A FINER PICTURE (glide_gpu.h, os_glide_fine).  The card of the scene may draw more pixels than the
++ * game counts: its images are `scale` times as wide and high, all that comes and goes is in the
++ * game's size -- a picture read is the mean of the fine one's, a picture written is made larger --
++ * and the fine picture last read stays for whoever shows it.
++ */
++static os_glide_vk *g_fine; static int g_fine_hold;
++#ifdef __SWITCH__
++unsigned os_vk_fine(void);                  /* the host's: how much finer (host/switch2/vkshow.c) */
++VkBuffer os_vk_picture(VkDeviceSize size);  /* ... and where its next picture goes: a buffer that lasts */
++#else
++static unsigned os_vk_fine(void){return 1;}
++static VkBuffer os_vk_picture(VkDeviceSize n){(void)n;return VK_NULL_HANDLE;}
++#endif
++int os_glide_fine(os_glide_fine_picture *f) {
++    const os_glide_vk *g=g_fine;
++    if(!g)return 0;
++    *f=(os_glide_fine_picture){g->low,g->width,g->height,g->scale};
++    return 1;
++}
++void os_glide_fine_hold(int rows){g_fine_hold=rows;}
++#ifdef __SWITCH__
++void os_vk_time(int what);                  /* (the presenter's log: where a picture's time goes) */
++#define OS_VK_TIME(n) os_vk_time(n)
++void vkshow_split(int rows,void (*run)(void *with,int from,int to),void *with);
++#define SPLIT(rows,run,with) vkshow_split(rows,run,with)
++#else
++#define OS_VK_TIME(n) ((void)0)
++#define SPLIT(rows,run,with) (run)(with,0,rows)
++#endif
++/* the two sums of every picture, for the compiler to do many pixels at once */
++#if defined(__GNUC__) && !defined(__clang__)
++#define MANY __attribute__((optimize("O3")))
++#else
++#define MANY
++#endif
++MANY static void low_row(uint16_t *restrict low,const uint32_t *restrict in,unsigned n) {
++    for(unsigned x=0;x<n;x++)low[x]=(uint16_t)((in[x]>>8&0xf800)|(in[x]>>5&0x7e0)|(in[x]>>3&31));
++}
+ static int enter(os_glide_vk *g){ return g&&(g->vk=os_vk_take(g->context))?0:-1; }
+ static void texture_release(os_glide_vk *g,struct vk_texture *t) {
+     if(t && !--t->refs){t->next=g->gone;g->gone=t;}
+@@ -64,8 +109,8 @@ static void pass_end(os_glide_vk *g){ if(g->drawing){g->vk->CmdEndRenderPass(g->
+ static int pass_begin(os_glide_vk *g) {
+     if(g->drawing)return 0;
+     if(begin(g))return -1;
+-    const VkRenderPassBeginInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=g->pass,.framebuffer=g->frame[1],.renderArea={{0,0},{g->width,g->height}}};
+-    const VkViewport view={0,0,(float)g->width,(float)g->height,0,1};
++    const VkRenderPassBeginInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=g->pass,.framebuffer=g->frame[1],.renderArea={{0,0},{g->width*g->scale,g->height*g->scale}}};
++    const VkViewport view={0,0,(float)(g->width*g->scale),(float)(g->height*g->scale),0,1};
+     g->vk->CmdBeginRenderPass(g->cmd,&info,VK_SUBPASS_CONTENTS_INLINE);
+     g->vk->CmdSetViewport(g->cmd,0,1,&view);
+     g->drawing=1;return 0;
+@@ -88,8 +133,8 @@ static int finish(os_glide_vk *g) {
+ }
+ /* n bytes of the store for this command buffer; none is left: what is written is done first */
+ static int room(os_glide_vk *g,VkDeviceSize n,VkDeviceSize *at) {
+-    if(n>STORE)return -1;
+-    if(g->used+n>STORE && finish(g))return -1;
++    if(n>g->room)return -1;
++    if(g->used+n>g->room && finish(g))return -1;
+     *at=g->used;g->used=(g->used+n+255)&~(VkDeviceSize)255;
+     return 0;
+ }
+@@ -215,7 +260,8 @@ static int batch(os_glide_vk *g) {
+         {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=set,.dstBinding=2,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,.pImageInfo=&last}};
+     vk->UpdateDescriptorSets(vk->device,3,fill,0,NULL);
+     if(pass_begin(g))return -1;
+-    const VkRect2D scissor={{(int32_t)s->p[GS_LEFT],(int32_t)s->p[GS_TOP]},{s->p[GS_RIGHT]-s->p[GS_LEFT],s->p[GS_BOTTOM]-s->p[GS_TOP]}};
++    const unsigned k=g->scale;
++    const VkRect2D scissor={{(int32_t)(k*s->p[GS_LEFT]),(int32_t)(k*s->p[GS_TOP])},{k*(s->p[GS_RIGHT]-s->p[GS_LEFT]),k*(s->p[GS_BOTTOM]-s->p[GS_TOP])}};
+     const uint32_t offset=(uint32_t)at;const VkDeviceSize corners=at+512;
+     vk->CmdSetScissor(g->cmd,0,1,&scissor);
+     vk->CmdSetStencilReference(g->cmd,VK_STENCIL_FACE_FRONT_AND_BACK,owner);
+@@ -241,6 +287,8 @@ static void discard(os_glide_vk *g) {
+ }
+ void os_glide_vk_close(os_glide_vk *g) {
+     if(!g)return;
++    if(g_fine==g)g_fine=NULL;
++    free(g->low);
+     const int taken=g->context&&!enter(g);      /* (not: the device is gone, and all that was made with it) */
+     if(!taken)g->vk=NULL;
+     discard(g);
+@@ -256,7 +304,10 @@ void os_glide_vk_close(os_glide_vk *g) {
+         vk->DestroyDescriptorSetLayout(vk->device,g->set_layout,NULL);
+         for(unsigned b=0;b<2;b++){vk->DestroyFramebuffer(vk->device,g->frame[b],NULL);os_vk_image_free(vk,&g->color[b]);}
+         os_vk_image_free(vk,&g->depth);vk->DestroyRenderPass(vk->device,g->pass,NULL);
+-        os_vk_buffer_free(vk,&g->store);os_vk_buffer_free(vk,&g->back);
++        os_vk_buffer_free(vk,&g->store);os_vk_buffer_free(vk,&g->back);os_vk_buffer_free(vk,&g->aside);
++        os_vk_buffer_free(vk,&g->whole);os_vk_buffer_free(vk,&g->mixed);os_vk_image_free(vk,&g->small);
++        vk->DestroyPipeline(vk->device,g->mix,NULL);vk->DestroyPipelineLayout(vk->device,g->mix_layout,NULL);
++        vk->DestroyDescriptorPool(vk->device,g->mix_pool,NULL);vk->DestroyDescriptorSetLayout(vk->device,g->mix_set,NULL);
+         vk->DestroyFence(vk->device,g->fence,NULL);vk->DestroyCommandPool(vk->device,g->commands,NULL);
+     }
+     sweep(g);
+@@ -282,8 +333,10 @@ static struct vk_texture *texture_make(os_glide_vk *g,unsigned w,unsigned h,unsi
+     barrier(g);
+     return t;
+ }
++static int mixer_make(os_glide_vk *g);
+ static int make(os_glide_vk *g) {
+     const os_vk *vk=g->vk;
++    const unsigned W=g->width*g->scale,H=g->height*g->scale;
+     const VkFormat depths[]={VK_FORMAT_D32_SFLOAT_S8_UINT,VK_FORMAT_D24_UNORM_S8_UINT};
+     for(unsigned i=0;i<2&&!g->depth_format;i++) {
+         VkFormatProperties has;vk->GetPhysicalDeviceFormatProperties(vk->gpu,depths[i],&has);
+@@ -294,8 +347,10 @@ static int make(os_glide_vk *g) {
+     if(!g->depth_format||vk->CreateCommandPool(vk->device,&pool,NULL,&g->commands)||vk->CreateFence(vk->device,&fence,NULL,&g->fence))return -1;
+     const VkCommandBufferAllocateInfo one={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=g->commands,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+     if(vk->AllocateCommandBuffers(vk->device,&one,&g->cmd)||
+-       os_vk_buffer_make(vk,&g->store,STORE,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)||
+-       os_vk_buffer_make(vk,&g->back,(VkDeviceSize)g->width*g->height*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT))return -1;
++       os_vk_buffer_make(vk,&g->store,g->room,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)||
++       os_vk_buffer_make_read(vk,&g->back,(VkDeviceSize)g->width*g->height*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT)||
++       (g->scale>1&&(os_vk_buffer_make_read(vk,&g->aside,(VkDeviceSize)g->width*g->height*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT)||
++                     !(g->low=calloc((size_t)g->width*g->height,sizeof *g->low)))))return -1;
+     /* the pass: what is there is kept, and may be read while it is drawn on */
+     const VkAttachmentDescription parts[2]={
+         {0,COLOR_FORMAT,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_STORE_OP_STORE,VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL},
+@@ -309,12 +364,12 @@ static int make(os_glide_vk *g) {
+         {0,VK_SUBPASS_EXTERNAL,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,all,VK_ACCESS_MEMORY_WRITE_BIT,any,0}};
+     const VkRenderPassCreateInfo pass={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,.attachmentCount=2,.pAttachments=parts,.subpassCount=1,.pSubpasses=&sub,.dependencyCount=3,.pDependencies=order};
+     if(vk->CreateRenderPass(vk->device,&pass,NULL,&g->pass)||
+-       os_vk_image_make(vk,&g->depth,g->depth_format,g->width,g->height,1,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0)||begin(g))return -1;
++       os_vk_image_make(vk,&g->depth,g->depth_format,W,H,1,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0)||begin(g))return -1;
+     layout(g,&g->depth,VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,1);
+     for(unsigned b=0;b<2;b++) {
+-        if(os_vk_image_make(vk,&g->color[b],COLOR_FORMAT,g->width,g->height,1,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_COLOR_BIT,0))return -1;
++        if(os_vk_image_make(vk,&g->color[b],COLOR_FORMAT,W,H,1,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_COLOR_BIT,0))return -1;
+         const VkImageView views[2]={g->color[b].view,g->depth.view};
+-        const VkFramebufferCreateInfo frame={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=g->pass,.attachmentCount=2,.pAttachments=views,.width=g->width,.height=g->height,.layers=1};
++        const VkFramebufferCreateInfo frame={.sType=VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,.renderPass=g->pass,.attachmentCount=2,.pAttachments=views,.width=W,.height=H,.layers=1};
+         if(vk->CreateFramebuffer(vk->device,&frame,NULL,&g->frame[b]))return -1;
+         layout(g,&g->color[b],VK_IMAGE_ASPECT_COLOR_BIT,1);
+     }
+@@ -329,6 +384,7 @@ static int make(os_glide_vk *g) {
+        vk->CreateShaderModule(vk->device,&vertex,NULL,&g->vertex)||vk->CreateShaderModule(vk->device,&fragment,NULL,&g->fragment))return -1;
+     const VkPipelineLayoutCreateInfo whole={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&g->set_layout};
+     static const uint32_t white=0xffffffff;
++    if(g->scale>1&&mixer_make(g))return -1;
+     return vk->CreatePipelineLayout(vk->device,&whole,NULL,&g->layout)||!(g->white=texture_make(g,1,1,1,&white,4))?-1:0;
+ }
+ os_glide_vk *os_glide_vk_open(unsigned w,unsigned h,char *error,size_t cap) {
+@@ -337,9 +393,12 @@ os_glide_vk *os_glide_vk_open(unsigned w,unsigned h,char *error,size_t cap) {
+     os_glide_vk *g=calloc(1,sizeof *g);if(!g)return NULL;
+     g->context=os_vk_open(error,cap);if(!g->context){free(g);return NULL;}
+     g->width=w;g->height=h;
++    g->scale=w>=640?os_vk_fine():1;             /* (the needle's little card stays as it is) */
++    if(g->scale!=2||w>2048||h>2048)g->scale=1;
++    g->room=(VkDeviceSize)STORE*(g->scale>1?2:1);
+     if(enter(g)||make(g)){if(error&&cap)snprintf(error,cap,"Vulkan initialization failed");os_glide_vk_close(g);return NULL;}
+     VkPhysicalDeviceProperties about;g->vk->GetPhysicalDeviceProperties(g->vk->gpu,&about);
+-    fprintf(stderr,"[glide-vulkan] %ux%u, %s, Vulkan %u.%u\n",w,h,about.deviceName,VK_VERSION_MAJOR(about.apiVersion),VK_VERSION_MINOR(about.apiVersion));
++    fprintf(stderr,"[glide-vulkan] %ux%u, %s, Vulkan %u.%u\n",w*g->scale,h*g->scale,about.deviceName,VK_VERSION_MAJOR(about.apiVersion),VK_VERSION_MINOR(about.apiVersion));
+     if(os_glide_vk_clear(g,0xff000000)||os_glide_vk_swap(g)||os_glide_vk_clear(g,0xff000000)){if(error&&cap)snprintf(error,cap,"Vulkan clear failed");os_glide_vk_close(g);return NULL;}
+     return g;
+ }
+@@ -348,31 +407,130 @@ int os_glide_vk_clear_depth(os_glide_vk *g,uint32_t c,float z) {
+     const VkClearAttachment all[2]={
+         {VK_IMAGE_ASPECT_COLOR_BIT,0,{.color={.float32={(c>>16&255)/255.f,(c>>8&255)/255.f,(c&255)/255.f,(c>>24)/255.f}}}},
+         {VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0,{.depthStencil={z,0}}}};
+-    const VkClearRect whole={{{0,0},{g->width,g->height}},0,1};
++    const VkClearRect whole={{{0,0},{g->width*g->scale,g->height*g->scale}},0,1};
+     g->vk->CmdClearAttachments(g->cmd,2,all,1,&whole);
+     g->dirty=1;
+     return 0;
+ }
+ int os_glide_vk_clear(os_glide_vk *g,uint32_t c){return os_glide_vk_clear_depth(g,c,1);}
++typedef struct { const uint32_t *from; uint32_t *out; uint16_t *low; unsigned width; } mean_job;
++static void mean_rows(void *with,int from,int to) {
++    const mean_job *j=with;const unsigned w=j->width;
++    for(int y=from;y<to;y++) {
++        memcpy(j->out+(size_t)y*w,j->from+(size_t)y*w,(size_t)w*4);
++        if(j->low)low_row(j->low+(size_t)y*w,j->out+(size_t)y*w,w);
++    }
++}
++/* the fine scene (`whole`) with what lies at `at` of the store over it, into `to` (host/switch2/shaders/compose.comp) */
++static int compose(os_glide_vk *g,VkDeviceSize at,VkBuffer to,uint32_t lo,uint32_t hi) {
++    const os_vk *vk=g->vk;
++    if(begin(g))return -1;
++    pass_end(g);barrier(g);
++    const VkDescriptorSet set=g->mix_sets[g->mix_next++%8];       /* (the work is waited for before eight are used) */
++    const VkDescriptorBufferInfo part[3]={{g->whole.buffer,0,VK_WHOLE_SIZE},{g->store.buffer,at,(VkDeviceSize)g->width*g->height*4},{to,0,VK_WHOLE_SIZE}};
++    VkWriteDescriptorSet fill[3];
++    for(unsigned i=0;i<3;i++)fill[i]=(VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=set,.dstBinding=i,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=part+i};
++    vk->UpdateDescriptorSets(vk->device,3,fill,0,NULL);
++    const uint32_t how[4]={g->width,g->height,lo,hi};
++    vk->CmdBindPipeline(g->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->mix);
++    vk->CmdBindDescriptorSets(g->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,g->mix_layout,0,1,&set,0,NULL);
++    vk->CmdPushConstants(g->cmd,g->mix_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof how,how);
++    vk->CmdDispatch(g->cmd,(g->width*2+15)/16,(g->height*2+7)/8,1);
++    barrier(g);
++    return 0;
++}
++static VkDeviceSize g_fine_at;
++uint32_t *os_glide_fine_over(void) {
++    os_glide_vk *g=g_fine;
++    if(!g||g->recording||enter(g)||batch(g)||room(g,(VkDeviceSize)g->width*g->height*4,&g_fine_at))return NULL;
++    return (uint32_t *)((char *)g->store.data+g_fine_at);
++}
++int os_glide_fine_show(uint32_t lo,uint32_t hi) {
++    os_glide_vk *g=g_fine;
++    VkBuffer to=g?os_vk_picture((VkDeviceSize)g->width*g->height*16):VK_NULL_HANDLE;
++    return !to||compose(g,g_fine_at,to,lo,hi)||finish(g)?-1:0;
++}
++static int mixer_make(os_glide_vk *g) {
++    const os_vk *vk=g->vk;
++    const VkDeviceSize fine=(VkDeviceSize)g->width*g->height*16;
++    VkDescriptorSetLayoutBinding bind[3];
++    for(unsigned i=0;i<3;i++)bind[i]=(VkDescriptorSetLayoutBinding){i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL};
++    const VkDescriptorSetLayoutCreateInfo set={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=3,.pBindings=bind};
++    const VkDescriptorPoolSize size={VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,24};
++    const VkDescriptorPoolCreateInfo pool={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,.maxSets=8,.poolSizeCount=1,.pPoolSizes=&size};
++    const VkPushConstantRange push={VK_SHADER_STAGE_COMPUTE_BIT,0,16};
++    if(os_vk_image_make(vk,&g->small,COLOR_FORMAT,g->width,g->height,1,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_COLOR_BIT,0)||
++       os_vk_buffer_make_local(vk,&g->whole,fine,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT)||
++       os_vk_buffer_make_local(vk,&g->mixed,fine,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT)||
++       vk->CreateDescriptorSetLayout(vk->device,&set,NULL,&g->mix_set)||vk->CreateDescriptorPool(vk->device,&pool,NULL,&g->mix_pool)||begin(g))return -1;
++    layout(g,&g->small,VK_IMAGE_ASPECT_COLOR_BIT,1);
++    const VkPipelineLayoutCreateInfo whole={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&g->mix_set,.pushConstantRangeCount=1,.pPushConstantRanges=&push};
++    const VkShaderModuleCreateInfo code={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=sizeof os_compose_spv,.pCode=os_compose_spv};
++    VkShaderModule module=VK_NULL_HANDLE;
++    if(vk->CreatePipelineLayout(vk->device,&whole,NULL,&g->mix_layout)||vk->CreateShaderModule(vk->device,&code,NULL,&module))return -1;
++    const VkComputePipelineCreateInfo info={.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,.layout=g->mix_layout,
++        .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=module,.pName="main"}};
++    const VkResult made=vk->CreateComputePipelines(vk->device,VK_NULL_HANDLE,1,&info,NULL,&g->mix);
++    vk->DestroyShaderModule(vk->device,module,NULL);
++    VkDescriptorSetLayout eight[8];for(unsigned i=0;i<8;i++)eight[i]=g->mix_set;
++    const VkDescriptorSetAllocateInfo sets={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=g->mix_pool,.descriptorSetCount=8,.pSetLayouts=eight};
++    return made||vk->AllocateDescriptorSets(vk->device,&sets,g->mix_sets)?-1:0;
++}
+ int os_glide_vk_read_buffer(os_glide_vk *g,unsigned b,void *p,size_t n) {
+     if(!g||g->recording||b>1||!p||n<(size_t)g->width*g->height*4||enter(g)||batch(g)||begin(g))return -1;
+-    const VkBufferImageCopy whole={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={g->width,g->height,1}};
++    const unsigned k=g->scale;
++    const int aside=k>1&&(g_fine_hold||b!=1);
++    /* on hold: the rows that are asked for, no more */
++    const unsigned rows=k>1&&g_fine_hold>0&&(unsigned)g_fine_hold<g->height?(unsigned)g_fine_hold:g->height;
++    const os_vk_buffer *to=aside?&g->aside:&g->back;
++    const VkBufferImageCopy whole={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={g->width,rows,1}};
+     const VkMemoryBarrier host={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+     pass_end(g);barrier(g);
+-    g->vk->CmdCopyImageToBuffer(g->cmd,g->color[b].image,VK_IMAGE_LAYOUT_GENERAL,g->back.buffer,1,&whole);
++    VkImage from=g->color[b].image;
++    if(k>1) {
++        const VkImageBlit half={.srcSubresource=whole.imageSubresource,.srcOffsets={{0,0,0},{(int32_t)(g->width*k),(int32_t)(rows*k),1}},
++            .dstSubresource=whole.imageSubresource,.dstOffsets={{0,0,0},{(int32_t)g->width,(int32_t)rows,1}}};
++        const VkBufferImageCopy every={.imageSubresource=whole.imageSubresource,.imageExtent={g->width*k,g->height*k,1}};
++        if(!aside)g->vk->CmdCopyImageToBuffer(g->cmd,from,VK_IMAGE_LAYOUT_GENERAL,g->whole.buffer,1,&every);
++        g->vk->CmdBlitImage(g->cmd,from,VK_IMAGE_LAYOUT_GENERAL,g->small.image,VK_IMAGE_LAYOUT_GENERAL,1,&half,VK_FILTER_LINEAR);
++        barrier(g);
++        from=g->small.image;
++    }
++    g->vk->CmdCopyImageToBuffer(g->cmd,from,VK_IMAGE_LAYOUT_GENERAL,to->buffer,1,&whole);
+     g->vk->CmdPipelineBarrier(g->cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,NULL,0,NULL);
+-    if(finish(g))return -1;
+-    memcpy(p,g->back.data,(size_t)g->width*g->height*4);
++    OS_VK_TIME(0);
++    if(finish(g)||os_vk_buffer_seen(g->vk,to))return -1;
++    OS_VK_TIME(1);
++    if(k==1){memcpy(p,to->data,(size_t)g->width*g->height*4);return 0;}
++    /* (the card has made the game's picture of it: the mean of each two by two) */
++    mean_job j={to->data,p,aside?NULL:g->low,g->width};
++    SPLIT((int)rows,mean_rows,&j);
++    OS_VK_TIME(2);
++    if(!aside)g_fine=g;
+     return 0;
+ }
+ int os_glide_vk_read(os_glide_vk *g,void *p,size_t n){return os_glide_vk_read_buffer(g,1,p,n);}
+ int os_glide_vk_write_buffer(os_glide_vk *g,unsigned b,const void *p,size_t n) {
+     VkDeviceSize at;
+     if(!g||g->recording||b>1||!p||n<(size_t)g->width*g->height*4||enter(g)||batch(g)||room(g,(VkDeviceSize)g->width*g->height*4,&at)||begin(g))return -1;
+-    memcpy((char *)g->store.data+at,p,(size_t)g->width*g->height*4);
+-    const VkBufferImageCopy whole={.bufferOffset=at,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={g->width,g->height,1}};
++    const unsigned k=g->scale;
++    VkBuffer from=g->store.buffer;
++    if(k==1)memcpy((char *)g->store.data+at,p,(size_t)g->width*g->height*4);
++    else {
++        /* where the game's picture is still what was read, the fine one goes on */
++        const uint32_t *in=p;uint32_t row[4096];
++        const int keep=g_fine==g&&!g_fine_hold;
++        for(unsigned y=0;y<g->height;y++,in+=g->width) {
++            const uint16_t *low=g->low+(size_t)y*g->width;
++            for(unsigned x=0;x<g->width;x++)row[x]=keep&&os_pack565(in[x])==low[x]?0:in[x]|0xff000000u;
++            memcpy((char *)g->store.data+at+(size_t)y*g->width*4,row,(size_t)g->width*4);
++        }
++        if(compose(g,at,g->mixed.buffer,0xff000000u,0xffffffffu))return -1;
++        from=g->mixed.buffer;at=0;
++    }
++    const VkBufferImageCopy whole={.bufferOffset=at,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={g->width*k,g->height*k,1}};
+     pass_end(g);barrier(g);
+-    g->vk->CmdCopyBufferToImage(g->cmd,g->store.buffer,g->color[b].image,VK_IMAGE_LAYOUT_GENERAL,1,&whole);
++    g->vk->CmdCopyBufferToImage(g->cmd,from,g->color[b].image,VK_IMAGE_LAYOUT_GENERAL,1,&whole);
+     barrier(g);
+     if(b==1)g->dirty=1;
+     return 0;
+diff --git a/port/src/common/glide/render_3dfx.c b/port/src/common/glide/render_3dfx.c
+index f90578c..f3d489b 100644
+--- a/port/src/common/glide/render_3dfx.c
++++ b/port/src/common/glide/render_3dfx.c
+@@ -81,8 +81,8 @@ int os_3dfx_fog_set(os_3dfx *r,const os_3dfx_fog *fog)
+ }
+ int os_3dfx_begin(os_3dfx *r, const uint32_t *b, size_t n)
+ {
+-    if (!r || r->active || !b || n != (size_t)r->width * r->height * 4) return -1;
+-    if (os_glide_gpu_clear_depth(r->gpu, 0xff000000, 0) || os_glide_gpu_write_buffer(r->gpu, 1, b, n)) return -1;
++    if (!r || r->active || (b && n != (size_t)r->width * r->height * 4)) return -1;
++    if (os_glide_gpu_clear_depth(r->gpu, 0xff000000, 0) || (b && os_glide_gpu_write_buffer(r->gpu, 1, b, n))) return -1;
+     r->active = 1;
+     return 0;
+ }
+diff --git a/port/src/common/glide/render_3dfx.h b/port/src/common/glide/render_3dfx.h
+index ed9ab72..918963a 100644
+--- a/port/src/common/glide/render_3dfx.h
++++ b/port/src/common/glide/render_3dfx.h
+@@ -37,6 +37,7 @@ int os_3dfx_scene_depth(os_3dfx *renderer,int enabled);
+ /* Native reconstruction of the supplied variant's texture/material pipeline.
+  * Select between frames; context-local, with no frontend/game globals. */
+ int os_3dfx_profile(os_3dfx *renderer,int profile);
++/* background NULL: black */
+ int os_3dfx_begin(os_3dfx *renderer, const uint32_t *background, size_t bytes);
+ /* Original Rally backdrop rectangles, expressed in the current physical viewport. */
+ typedef struct {
+diff --git a/port/src/common/maths.h b/port/src/common/maths.h
+index 5517609..4acf311 100644
+--- a/port/src/common/maths.h
++++ b/port/src/common/maths.h
+@@ -41,7 +41,8 @@
+ #if defined(__FAST_MATH__)
+ #error "the sums must be done as they are written: no -ffast-math"
+ #endif
+-#if defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ != 0
++/* (16: a processor with half precision, as the Switch 2's: _Float16 alone is its own type too; float and double are as with 0) */
++#if defined(__FLT_EVAL_METHOD__) && __FLT_EVAL_METHOD__ != 0 && __FLT_EVAL_METHOD__ != 16
+ #error "the sums must be done in their own type: on a 32-bit x86, -msse2 -mfpmath=sse"
+ #endif
+ 
+diff --git a/port/src/common/picture.c b/port/src/common/picture.c
+index 1431620..a5d59aa 100644
+--- a/port/src/common/picture.c
++++ b/port/src/common/picture.c
+@@ -150,6 +150,7 @@ static uint32_t show_color(uint32_t c)
+           | (uint32_t)((c >> 8 & 255) * g_show_fade) << 8 | (uint32_t)((c & 255) * g_show_fade);
+     return c;
+ }
++uint32_t show_rgb(uint32_t c) { return show_color(c); }     /* a colour with the fades asked for */
+ uint32_t show_pixel(os_pixel p, const uint32_t *pal)
+ { return p & OS_RGB565 ? show_color(os_rgb565((uint16_t)p)) : pal[p & 255]; }
+ 
+diff --git a/port/src/common/picture.h b/port/src/common/picture.h
+index 8907e83..32f33f3 100644
+--- a/port/src/common/picture.h
++++ b/port/src/common/picture.h
+@@ -38,6 +38,7 @@ extern int g_yd;
+ extern int g_tall, g_oy;
+ extern int g_3dfx_rows;
+ extern int g_rally_glide_hud, g_rally_race_text;
++uint32_t show_rgb(uint32_t c);
+ extern int g_mirror_pass;
+ extern int g_hud_top, g_hud_bot;
+ extern int g_clip[4];
+diff --git a/port/src/common/raster.c b/port/src/common/raster.c
+index 08fb515..a08037c 100644
+--- a/port/src/common/raster.c
++++ b/port/src/common/raster.c
+@@ -17,6 +17,7 @@
+ #include "host/thread.h"
+ #include "common/backdrop.h"
+ #include "common/draw.h"
++#include "common/glide/glide_gpu.h"
+ #include "common/glide/logo.h"
+ #include "common/glide/render_3dfx.h"
+ #include "common/materials.h"
+@@ -812,7 +813,9 @@ static void glide_flush(void)
+     static unsigned order[TRI_LIST];
+     if (!g_tri_n && !g_rally_backdrop_pending) return;
+     glide_prepare_target();
+-    for (int i = 0; i < FB_W * FB_H; ++i) pixels[i] = os_pixel_rgb(fb[i], g_pal);
++    /* (before a backdrop the picture was made black, and nothing is on it yet: common/backdrop.c) */
++    const int black = g_rally_backdrop_pending;
++    if (!black) for (int i = 0; i < FB_W * FB_H; ++i) pixels[i] = os_pixel_rgb(fb[i], g_pal);
+     size_t bytes = (size_t)FB_W * FB_H * 4;
+     if(os_3dfx_scene_depth(g_glide,g_rally_menu_depth))glide_fail("cannot set scene depth");
+     if(os_3dfx_profile(g_glide,os_game()==OS_GAME_RALLY?OS_3DFX_PROFILE_RALLY:OS_3DFX_PROFILE_S2))glide_fail("cannot set renderer profile");
+@@ -821,7 +824,13 @@ static void glide_flush(void)
+     const uint32_t fog=g_s2_cond==2?0xffb8b8b8u:0xff000000u;
+     if(os_game()==OS_GAME_RALLY)
+         os_3dfx_rally_fog_target(g_glide,fog);
+-    if (os_3dfx_begin(g_glide, pixels, bytes)) glide_fail("cannot begin frame");
++#ifdef __SWITCH__
++    const int rows = g_mirror_pass && g_vh > 0 && g_vh < FB_H ? g_vh : FB_H;
++    os_glide_fine_hold(g_mirror_pass ? rows : 0);       /* (the mirror's picture is not the screen's, and has few rows) */
++#else
++    const int rows = FB_H;
++#endif
++    if (os_3dfx_begin(g_glide, black ? NULL : pixels, bytes)) glide_fail("cannot begin frame");
+     if(g_rally_backdrop_pending){
+         if(os_3dfx_rally_backdrop(g_glide,&g_rally_backdrop_view,g_rally_backdrop_pixels,(uint16_t)g_ground_colour))
+             glide_fail("cannot draw Rally backdrop");
+@@ -865,7 +874,10 @@ static void glide_flush(void)
+         if (os_3dfx_draw(g_glide, &mat, v, g_fade_on ? g_fade_near : 0, g_fade_on ? g_fade_far : 0, fog)) glide_fail("cannot submit original material/triangle");
+     }
+     if (os_3dfx_end(g_glide, pixels, bytes)) glide_fail("GPU frame failed");
+-    for (int i = 0; i < FB_W * FB_H; ++i) fb[i] = os_pixel565(os_pack565(pixels[i]));
++#ifdef __SWITCH__
++    os_glide_fine_hold(0);
++#endif
++    for (int i = 0; i < FB_W * rows; ++i) fb[i] = os_pixel565(os_pack565(pixels[i]));
+     g_tri_n = 0;
+ }
+ 
+diff --git a/port/src/host/control_choice.c b/port/src/host/control_choice.c
+index ee5cf00..2d517cc 100644
+--- a/port/src/host/control_choice.c
++++ b/port/src/host/control_choice.c
+@@ -3,6 +3,10 @@
+  * of places when a key is in use, whose controller is whose, and the file launcher.controls.
+  */
+ 
++#ifdef __SWITCH__
++#include <stdio.h>
++#include "host/port.h"          /* (os_rename) */
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+diff --git a/port/src/host/controls.c b/port/src/host/controls.c
+index 4622f42..3b97389 100644
+--- a/port/src/host/controls.c
++++ b/port/src/host/controls.c
+@@ -29,6 +29,7 @@
+  */
+ #include <stdio.h>
+ #include <string.h>
++#include "common/maths.h"
+ #include "common/series/control_sampler.h"
+ #include "engine/keys.h"
+ #include "host/control_choice.h"
+@@ -362,6 +363,18 @@ static void player_joins(int player)
+     pad_find();
+ }
+ 
++void controls_right_stick(float *x, float *y)
++{
++    *x = *y = 0.0f;
++    if (!g_pad[0]) return;
++    const float ax = (float)host_pad_axis(g_pad[0], OS_AXIS_RX) / 32767.0f, ay = (float)host_pad_axis(g_pad[0], OS_AXIS_RY) / 32767.0f;
++    const float away = sqrtf(ax * ax + ay * ay), dead = 0.2f;
++    if (away <= dead) return;                              /* a stick at rest is never quite in the middle */
++    const float k = ((away > 1.0f ? 1.0f : away) - dead) / (1.0f - dead) / away;
++    *x = ax * k;
++    *y = ay * k;
++}
++
+ void controls_menu_mode(int on) { g_menu = on; }
+ void controls_start_back(int start, int back) { g_start_key = start; g_back_key = back; }
+ 
+diff --git a/port/src/host/controls.h b/port/src/host/controls.h
+index c40d656..7907739 100644
+--- a/port/src/host/controls.h
++++ b/port/src/host/controls.h
+@@ -30,6 +30,8 @@ void controls_rally_consume(int key);
+ /* 1 = the controller's buttons work the menus (arrows, ENTER, ESC);
+    0 = they are the car's (only START, BACK and Y are turned into keys) */
+ void controls_menu_mode(int on);
++/* the first player's right stick, -1 .. 1 each way, 0 at rest (y: down is more) */
++void controls_right_stick(float *x, float *y);
+ /* the keys START and BACK are (0: none) -- ENTER and ESC unless the program says otherwise:
+    in a race START is PAUSE (the game's pause screen, and out of it again) */
+ void controls_start_back(int start, int back);
+diff --git a/port/src/host/port.c b/port/src/host/port.c
+index 54b2d5b..1a4aa70 100644
+--- a/port/src/host/port.c
++++ b/port/src/host/port.c
+@@ -48,6 +48,32 @@ extern const struct mach_header_64 __dso_handle;
+ #define unsetenv(name) _putenv_s(name, "")
+ #endif
+ 
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++#define off64_t off_t
++/* The linker script keeps this program's own statics between these names (port/CMakeLists.txt):
++   what is put back between its parts is theirs, not SDL's nor the system library's. */
++#define __data_start __start_osdata
++#define _edata       __stop_osdata
++#define __bss_start  __start_osbss
++#define _end         __stop_osbss
++
++int os_rename(const char *from, const char *to)
++{
++    struct stat st;
++    char old[1300];
++    if (stat(from, &st) != 0) return -1;
++    if (stat(to, &st) != 0) return rename(from, to);
++    /* (the old file goes only when the new one has its name) */
++    if (snprintf(old, sizeof old, "%s.old", to) >= (int)sizeof old) return -1;
++    remove(old);
++    if (rename(to, old) != 0) return -1;
++    if (rename(from, to) != 0) { rename(old, to); return -1; }
++    remove(old);
++    return 0;
++}
++#endif
++
+ /* a block the port allocated: on a list, so that all of them can be let go at once */
+ typedef struct block { struct block *prev, *next; size_t size; uint64_t magic; } block;
+ #define MAGIC 0x4f53626c6f636b21ull
+@@ -135,7 +161,12 @@ static int is_dir(const char *p)
+ int os_same_place(const char *a, const char *b)
+ {
+     struct stat x, y;
++#ifdef __SWITCH__
++    (void)x; (void)y;
++    return a[0] && !strcasecmp(a, b);        /* (the SD card's files have no numbers: all are 0) */
++#else
+     return a[0] && b[0] && stat(a, &x) == 0 && stat(b, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
++#endif
+ }
+ 
+ static int is_file(const char *dir, const char *name)
+@@ -309,8 +340,12 @@ static FILE *bytes_stream(unsigned char *buf, long real)
+     m->bytes = buf; m->len = real; m->at = 0;
+ #ifdef __APPLE__
+     FILE *f = funopen(m, mem_read, NULL, mem_seek, mem_close);
++#else
++    #ifdef __SWITCH__
++    static const cookie_io_functions_t io = { (cookie_read_function_t *)mem_read, NULL, (cookie_seek_function_t *)mem_seek, (cookie_close_function_t *)mem_close };
+ #else
+     static const cookie_io_functions_t io = { mem_read, NULL, mem_seek, mem_close };
++#endif
+     FILE *f = fopencookie(m, "rb", io);
+ #endif
+     if (!f) { free(buf); free(m); }
+@@ -823,6 +858,44 @@ static void options_from_environment(void)
+ /* an option, asked now: of the table, or of the host by a part that runs without os_init */
+ const char *os_option_now(const char *name) { return K ? os_option(name) : host_switch(name); }
+ 
++#ifdef __SWITCH__
++/* THE GAME WHEREVER IT LIES in the program's folder: a folder with DATA and GFX, whatever it is
++   called, or a disc's image (.cue with its .bin, .chd), up to three folders down */
++static void switch_find(const char *dir, int deep, char found[4][700])
++{
++    const int here = which_game(dir);
++    if (here && !found[here][0] && strlen(dir) < 700) strcpy(found[here], dir);
++    DIR *d = here ? NULL : opendir(dir);
++    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
++        char path[700];
++        if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
++        if (is_dir(path)) { if (deep < 3) switch_find(path, deep + 1, found); continue; }
++        const char *dot = strrchr(e->d_name, '.');
++        if (!dot || (strcasecmp(dot, ".cue") && strcasecmp(dot, ".chd"))) continue;
++        const int game = which_game(path);
++        if (game && !found[game][0]) strcpy(found[game], path);
++    }
++    if (d) closedir(d);
++}
++
++/* no game was found: what is there, for the log */
++static void switch_folder_tell(const char *dir, int deep)
++{
++    DIR *d = opendir(dir);
++    if (!deep) printf("What is in %s:%s\n", dir, d ? "" : " it cannot be read");
++    int n = 0;
++    for (struct dirent *e; d && (e = readdir(d)) != NULL && n < 90;) {
++        char path[700];
++        if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
++        const int folder = is_dir(path);
++        printf("  %*s%s%s\n", deep * 2, "", e->d_name, folder ? "/" : "");
++        n++;
++        if (folder && deep < 2) switch_folder_tell(path, deep + 1);
++    }
++    if (d) closedir(d);
++}
++#endif
++
+ /* the start cannot go on: `text` (NULL: it was told already), and what it had begun given back */
+ static int init_failed(const char *text)
+ {
+@@ -851,6 +924,7 @@ int os_init(int argc, char **argv)
+     int game = os_option("OPENSCREAMER_GAME") ? atoi(os_option("OPENSCREAMER_GAME")) : 0;    /* 0: whichever is found */
+     if (os_option("OPENSCREAMER_VERSION")) snprintf(K->version, sizeof K->version, "%s", os_option("OPENSCREAMER_VERSION"));
+     K->backend = os_gpu_backend_available(OS_BACKEND_METAL) ? OS_BACKEND_METAL
++               : os_gpu_backend_available(OS_BACKEND_VULKAN) && !os_gpu_backend_available(OS_BACKEND_OPENGL) ? OS_BACKEND_VULKAN
+                : os_gpu_backend_available(OS_BACKEND_OPENGL) ? OS_BACKEND_OPENGL : OS_BACKEND_DEFAULT;
+     K->argv[K->argc++] = argv[0];
+     for (int i = 1; i < argc && K->argc < 15; i++) {
+@@ -894,6 +968,11 @@ int os_init(int argc, char **argv)
+         char *slash = strrchr(exe, '/');
+         if (slash) *slash = 0; else strcpy(exe, ".");
+     } else strcpy(exe, ".");
++#elif defined(__SWITCH__)
++    snprintf(exe, sizeof exe, VKSHOW_DIR);          /* everything is in one folder of the SD card */
++    mkdir(exe, 0755);
++    if (chdir(exe) != 0) { }                        /* (the paths below are whole ones too) */
++    if (!home) home = exe;
+ #else
+     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+     if (n > 0) { exe[n] = 0; char *s = strrchr(exe, '/'); if (s) *s = 0; } else strcpy(exe, ".");
+@@ -927,6 +1006,9 @@ int os_init(int argc, char **argv)
+                 else snprintf(cand, sizeof cand, where[i], g == OS_GAME_RALLY ? "rally" : g == 2 ? "2" : "");
+                 if (is_dir(cand) && which_game(cand) == g) snprintf(found[g], 700, "%s", cand);
+             }
++#ifdef __SWITCH__
++        if (!found[1][0] && !found[2][0] && !found[3][0]) switch_find(exe, 0, found);
++#endif
+         /* THE VERSIONS FOUND of each game (os_versions_from, os_game_places: the core finds them by the same
+            two).  A game is a folder or an archive of its versions, and the two are one thing in two forms -- an
+            archive unpacked into a folder is that archive.  The places, in the one order they are read in: the
+@@ -1015,6 +1097,17 @@ int os_init(int argc, char **argv)
+     }
+ #ifdef _WIN32
+     win_output();
++#endif
++#ifdef __SWITCH__
++    {   /* no console: what is printed goes to a file */
++        char log[900];
++        snprintf(log, sizeof log, "%s/openscreamer.log", K->home);
++        if (freopen(log, "w", stdout)) {
++            setvbuf(stdout, NULL, _IOLBF, 1024);
++            stderr = stdout;            /* (a file open for writing cannot be opened a second time here) */
++        }
++        if (!K->src) switch_folder_tell(exe, 0);
++    }
+ #endif
+     if (!K->src && stat(K->data, &(struct stat){ 0 }) == 0) {         /* something is there, and it is nothing that is read: said as the source says it */
+         char why[500] = "", text[1400];
+@@ -1041,10 +1134,25 @@ int os_init(int argc, char **argv)
+         char text[1200];
+         snprintf(text, sizeof text, "openscreamer: no game at \"%s\".\n"
+                  "Name the game's folder (with DATA and GFX) with -data DIR, or put it next to the program as \"screamer\".\n", K->data);
++#ifdef __SWITCH__
++        host_error(text, "SCREAMER RALLY WAS NOT FOUND ON THE SD CARD.\n\nPUT IN THE FOLDER\nSWITCH/OPENSCREAMER-RALLY\n\n"
++                         "THE .CUE AND .BIN OF YOUR DISC\n\nOR A FOLDER SCREAMERRALLY\nWITH THE DISC'S DATA AND GFX IN IT.");
++        return init_failed(NULL);
++#endif
+         host_error(text, "Game not found.\n\nPut the game's folder, the one with DATA and GFX, next to the program as "
+                          "\"screamer\", \"screamer2\" or \"screamerrally\".");
+         return init_failed(NULL);
+     }
++#ifdef __SWITCH__
++    /* 3Dfx is what this program is for; software.txt in its folder: the game's own drawing in
++       65K colours, 256.txt: in 256 */
++    if (vkshow_asked("cpu.txt")) { K->backend = OS_BACKEND_CPU; K->backend_cli = 1; }
++    if (!K->both && K->game != OS_GAME_SCREAMER) {
++        K->renderer = !vkshow_asked("software.txt") && !vkshow_asked("256.txt");
++        K->colors = !vkshow_asked("256.txt");
++    }
++    printf("OpenScreamer %s: game %d, %s, %s\n", OS_VERSION, K->game, K->data, K->renderer ? "3Dfx" : "software");
++#endif
+     if (K->renderer) K->colors = 1;
+     if (K->renderer && (!os_3dfx_available() || (K->game != 2 && K->game != OS_GAME_RALLY)))
+         return init_failed("3Dfx needs Screamer 2 or Screamer Rally, on macOS\n");
+diff --git a/port/src/host/port.h b/port/src/host/port.h
+index 70d3da7..bdb1763 100644
+--- a/port/src/host/port.h
++++ b/port/src/host/port.h
+@@ -207,6 +207,14 @@ int  os_unsetenv(const char *name);
+ #define mkdir(path, mode) _mkdir(path)
+ #endif
+ 
++#ifdef __SWITCH__
++/* Switch: the SD card's file system does not rename onto a file that is there */
++int os_rename(const char *from, const char *to);
++#ifndef OS_PORT_IMPL
++#define rename(a, b)   os_rename(a, b)
++#endif
++#endif
++
+ #ifndef OS_PORT_IMPL
+ #define getenv(n)        ((char *)(__builtin_constant_p(n) ? os_getenv(n) : os_option_now(n)))
+ #define setenv(n, v, o)  os_setenv(n, v, o)
+diff --git a/port/src/host/sdl/clock.c b/port/src/host/sdl/clock.c
+index 8f3afb4..2a2bdb6 100644
+--- a/port/src/host/sdl/clock.c
++++ b/port/src/host/sdl/clock.c
+@@ -10,6 +10,9 @@
+ #include "host/host.h"
+ #include "host/log.h"
+ #include "host/port.h"
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++#endif
+ 
+ uint64_t host_real_ms(void)        { return SDL_GetTicks64(); }
+ uint64_t host_real_fine(void)      { return SDL_GetPerformanceCounter(); }
+@@ -43,6 +46,9 @@ void host_begin(void)
+ {
+     const char *step = getenv("OS_CLOCK");
+     host_log_open(getenv("OS_HOSTLOG"));
++#ifdef __SWITCH__
++    if (!vkshow_asked("50fps.txt")) host_frame_rate(HOST_RATE_FAST);
++#endif
+     if (getenv("OS_FRAMERATE")) host_frame_rate(atoi(getenv("OS_FRAMERATE")));
+     if (!step) return;
+     const char *seed = getenv("OS_SEED"), *end = getenv("OS_CLOCK_END");
+diff --git a/port/src/host/sdl/controls.c b/port/src/host/sdl/controls.c
+index d8b85df..73f36d7 100644
+--- a/port/src/host/sdl/controls.c
++++ b/port/src/host/sdl/controls.c
+@@ -7,6 +7,17 @@
+ #include "host/controls.h"
+ #include "host/input.h"
+ #include "host/sdl/keys.h"
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++/* Nintendo's letters: SDL calls the lower button A, which here is B.  The button marked A is the games' A. */
++static int by_letter(int b)
++{
++    return b == SDL_CONTROLLER_BUTTON_A ? SDL_CONTROLLER_BUTTON_B : b == SDL_CONTROLLER_BUTTON_B ? SDL_CONTROLLER_BUTTON_A
++         : b == SDL_CONTROLLER_BUTTON_X ? SDL_CONTROLLER_BUTTON_Y : b == SDL_CONTROLLER_BUTTON_Y ? SDL_CONTROLLER_BUTTON_X : b;
++}
++#else
++#define by_letter(b) (b)
++#endif
+ 
+ /* OS_PAD_ has SDL's buttons in SDL's order, OS_AXIS_ its axes */
+ _Static_assert(OS_PAD_A == SDL_CONTROLLER_BUTTON_A + 1 && OS_PAD_R3 == SDL_CONTROLLER_BUTTON_RIGHTSTICK + 1 &&
+@@ -69,7 +80,7 @@ int host_pad_open(int pad)
+ 
+ void host_pad_close(int pad)            { SDL_GameControllerClose(opened(pad)); }
+ void host_pads_update(void)             { SDL_GameControllerUpdate(); }
+-int  host_pad_button(int pad, int input) { return SDL_GameControllerGetButton(opened(pad), (SDL_GameControllerButton)(input - 1)); }
++int  host_pad_button(int pad, int input) { return SDL_GameControllerGetButton(opened(pad), (SDL_GameControllerButton)by_letter(input - 1)); }
+ int  host_pad_axis(int pad, int axis)   { return SDL_GameControllerGetAxis(opened(pad), (SDL_GameControllerAxis)axis); }
+ 
+ /* the controller is only told when the strength has changed, or to keep it going */
+@@ -80,7 +91,11 @@ void host_pad_rumble(int pad, int heavy, int light)
+     if (!pad) { was_heavy = was_light = -1; return; }
+     const Uint32 now = SDL_GetTicks();
+     if (heavy == was_heavy && light == was_light && (!(heavy | light) || now - told < 300)) return;
++#ifdef __SWITCH__
++    vkshow_rumble((float)heavy / 65535.0f, (float)light / 65535.0f);
++#else
+     SDL_GameControllerRumble(opened(pad), (Uint16)heavy, (Uint16)light, 1000);
++#endif
+     was_heavy = heavy; was_light = light; told = now;
+ }
+ 
+@@ -97,7 +112,7 @@ static int as_key(SDL_Event *ev, int key, int down)
+     ev->key.timestamp = stamp;
+     ev->key.state = down ? SDL_PRESSED : SDL_RELEASED;
+     ev->key.keysym.sym = sym;
+-    ev->key.keysym.scancode = SDL_GetScancodeFromKey(sym);
++    ev->key.keysym.scancode = sdl_place_of(key);     /* (SDL without a screen has no map of the keys) */
+     return 1;
+ }
+ 
+@@ -122,7 +137,7 @@ static int poll_controls(SDL_Event *ev)
+         case SDL_CONTROLLERBUTTONDOWN:
+         case SDL_CONTROLLERBUTTONUP:
+             down = ev->type == SDL_CONTROLLERBUTTONDOWN;
+-            key = controls_pad_button(ev->cbutton.which + 1, ev->cbutton.button + 1, down);
++            key = controls_pad_button(ev->cbutton.which + 1, by_letter(ev->cbutton.button) + 1, down);
+             if (key) return as_key(ev, key, down);
+             continue;
+         case SDL_CONTROLLERAXISMOTION:
+diff --git a/port/src/host/sdl/window.c b/port/src/host/sdl/window.c
+index 62a0de7..6c5ab61 100644
+--- a/port/src/host/sdl/window.c
++++ b/port/src/host/sdl/window.c
+@@ -17,6 +17,7 @@
+ #include "host/sdl/keys.h"
+ #include "engine/state.h"
+ #include "common/glide/gpu_backend.h"
++#include "common/glide/glide_gpu.h"
+ #include "common/picture.h"
+ #include "common/raster.h"
+ 
+@@ -63,6 +64,10 @@ player_input g_player[OS_PLAYERS];       /* what each player's controls keep fro
+  * when the picture's size changes).
+  */
+ 
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++#endif
++
+ int host_memory_mb(void)
+ {
+     const int megabytes = SDL_GetSystemRAM();
+@@ -75,11 +80,62 @@ void host_message(int error, const char *format, va_list values)
+     (vfprintf)(error ? stderr : stdout, format, values);
+ }
+ 
++#ifdef __SWITCH__
++/* There is no terminal and no box: the text on the whole screen, until a button is pressed. */
++static const uint8_t *notice_letter(int c);
++static void error_screen(const char *text)
++{
++    enum { W = 640, H = 480, K = 2 };
++    static int inside;                      /* (the window itself may be what fails) */
++    if (inside) return;
++    inside = 1;
++    const int there = host_window();
++    inside = 0;
++    if (!there) return;
++    uint32_t *rgb = (malloc)(W * H * sizeof *rgb);
++    if (!rgb) return;
++    for (int i = 0; i < W * H; i++) rgb[i] = 0xff101830u;
++    char all[2600];
++    snprintf(all, sizeof all, "%s", text);
++    /* (the last row says how to go on) */
++    int x = 24, y = 32, last = 0;
++    for (const char *p = all; ; p++) {
++        if (!*p) {
++            if (last) break;
++            last = 1; p = "PRESS A OR + TO LEAVE"; x = 24; y = H - 40;
++        }
++        if (*p == '\n' || x > W - 36) { x = 24; y += 22; if (*p == '\n') continue; }
++        if (*p == ' ' && x == 24) continue;
++        const uint8_t *shape = notice_letter((unsigned char)*p);
++        for (int j = 0; j < 7 * K; j++)
++            for (int i = 0; i < 5 * K; i++)
++                if (shape[j / K] & 16 >> i / K && y + j < H - (y < H - 40 ? 48 : 0)) rgb[(y + j) * W + x + i] = 0xffffffffu;
++        x += 6 * K;
++    }
++    for (int i = 0; i < SDL_NumJoysticks(); i++) if (SDL_IsGameController(i)) SDL_GameControllerOpen(i);
++    const uint32_t from = SDL_GetTicks();
++    for (int on = 1; on;) {
++        SDL_Event e;
++        vkshow_upload(rgb, W, H);
++        vkshow_present();
++        SDL_Delay(15);
++        while (SDL_PollEvent(&e)) {
++            if (e.type == SDL_QUIT) on = 0;
++            /* (the press that started the program is not an answer) */
++            if ((e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_JOYBUTTONDOWN) && SDL_GetTicks() - from > 700) on = 0;
++        }
++    }
++    (free)(rgb);
++}
++#endif
++
+ /* On the terminal; on Windows, where a program started from its icon has none, in a box too. */
+ void host_error(const char *text, const char *window)
+ {
+     fputs(text, stderr);
+-#ifdef _WIN32
++#ifdef __SWITCH__
++    error_screen(window ? window : text);
++#elif defined(_WIN32)
+     if (!os_console() && !(getenv)("SDL_VIDEODRIVER"))       /* (SDL's own variable, not an option of the program: a test's screen) */
+         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenScreamer", window ? window : text, NULL);
+ #else
+@@ -121,6 +177,11 @@ static const uint8_t *notice_letter(int c)
+     if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+     if (c >= 'A' && c <= 'Z') return letter[c - 'A'];
+     if (c >= '0' && c <= '9') return figure[c - '0'];
++    static const uint8_t line[7] = {0,0,0,14,0,0,0}, stroke[7] = {1,1,2,4,8,16,16}, tick[7] = {4,4,8,0,0,0,0}, plus[7] = {0,4,4,31,4,4,0};
++    if (c == '-') return line;
++    if (c == '/') return stroke;
++    if (c == '\'') return tick;
++    if (c == '+') return plus;
+     return c == '.' ? dot : c == ',' ? comma : c == ':' ? colon : c == '(' ? open : c == ')' ? closed : none;
+ }
+ 
+@@ -181,6 +242,26 @@ static void no_window(const char *what)
+ 
+ const char *host_system_dir(void) { return os_home_dir(); }
+ 
++#ifdef __SWITCH__
++/* Switch 2: no window of SDL's, which would take the console's from Vulkan */
++#include "host/switch2/vkshow.h"
++static char g_vk_there[64];             /* stands for the window, the renderer and the texture */
++
++int host_window(void)
++{
++    if (os_slot(0)) return 1;
++    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++    if (SDL_Init(SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) { no_window("SDL_Init"); return 0; }
++    if (!vkshow_init()) { SDL_SetError("see vulkan.log"); no_window("Vulkan"); return 0; }
++    os_slot_set(0, g_vk_there); os_slot_set(1, g_vk_there);
++    return 1;
++}
++int  host_window_there(void)    { return os_slot(1) != NULL; }
++void host_window_close(void)    { os_slot_set(2, NULL); os_slot_set(1, NULL); os_slot_set(0, NULL); }
++void host_title(const char *text) { (void)text; }
++void host_full_screen(void)     { }
++int  host_picture(int w, int h) { (void)w; (void)h; os_slot_set(2, g_vk_there); return 1; }
++#else
+ int host_window(void)
+ {
+     SDL_Window *win = os_slot(0);
+@@ -261,14 +342,60 @@ int host_picture(int w, int h)
+     os_slot_set(2, tex);
+     return tex != NULL;
+ }
++#endif
++
++#ifdef __SWITCH__
++/* THE FINER 3D (common/glide/glide_gpu.h) with the game's own drawing over it: a pixel that is
++   still the scene's is shown as the card's four, any other (instruments, texts) as it is */
++typedef struct { const os_pixel *pixels; const uint32_t *palette; const uint16_t *low; uint32_t *over; int width; } fine_job;
++static void fine_rows(void *with, int from, int to)
++{
++    const fine_job *j = with;
++    const int width = j->width;
++    for (int y = from; y < to; y++) {
++        uint32_t row[FB_MAXW];              /* (made in the cache, then copied) */
++        const os_pixel *p = j->pixels + y * width;
++        const uint16_t *low = j->low + y * width;
++        for (int x = 0; x < width; x++) row[x] = p[x] == (OS_RGB565 | low[x]) ? 0 : show_pixel(p[x], j->palette) | 0xff000000u;
++        memcpy(j->over + y * width, row, (size_t)width * sizeof *row);
++    }
++}
++static int picture_put_fine(const os_pixel *pixels, int width, int rows, const uint32_t *palette)
++{
++    enum { W = 1280, H = 960 };
++    os_glide_fine_picture f;
++    const notice *const told = os_slot(13);
++    if ((told && told->text[0]) || !os_renderer() || !os_glide_fine(&f) || f.scale != 2 || (int)f.width != width || (int)f.height != rows || 2 * width != W || 2 * rows != H) return 0;
++    const int n = width * rows;
++    int same = 0, asked = 0;
++    for (int i = 0; i < n; i += 37, asked++) same += pixels[i] == (OS_RGB565 | f.low[i]);
++    if (same < asked / 20) return 0;        /* (another screen: what is alike is so by chance) */
++    os_vk_time(0);
++    static fine_job j;
++    j.pixels = pixels; j.palette = palette; j.low = f.low; j.width = width; j.over = os_glide_fine_over();
++    if (!j.over) return 0;
++    vkshow_split(rows, fine_rows, &j);
++    if (os_glide_fine_show(show_rgb(0xff000000u), show_rgb(0xffffffffu))) return 0;
++    vkshow_composed(W, H);
++    os_vk_time(3);
++    return 1;
++}
++#endif
+ 
+ /* through 32 bits into the texture */
+ void host_picture_put(const os_pixel *pixels, int width, int rows, const uint32_t *palette)
+ {
++#ifdef __SWITCH__
++    if (picture_put_fine(pixels, width, rows, palette)) return;
++#endif
+     static uint32_t rgb[FB_MAXW * (FB_MAXH + 40)];
+     for (int i = 0; i < width * rows; i++) rgb[i] = show_pixel(pixels[i], palette);
+     notice_draw(rgb, width, rows);
++#ifdef __SWITCH__
++    vkshow_upload(rgb, width, rows);
++#else
+     SDL_UpdateTexture(os_slot(2), NULL, rgb, width * (int)sizeof(uint32_t));
++#endif
+     host_log_picture(rgb, width, rows);
+ }
+ 
+@@ -295,11 +422,15 @@ static void wait_place(void)
+ 
+ void host_show(void)
+ {
+-    SDL_Renderer *ren = os_slot(1);
+     wait_place();
++#ifdef __SWITCH__
++    vkshow_present();
++#else
++    SDL_Renderer *ren = os_slot(1);
+     SDL_RenderClear(ren);
+     SDL_RenderCopy(ren, os_slot(2), NULL, NULL);
+     SDL_RenderPresent(ren);
++#endif
+     host_log_shown();
+     host_clock_shown();
+     if (host_clock_ended()) {                    /* OS_CLOCK_END: as if the window were closed */
+@@ -312,7 +443,9 @@ void host_show(void)
+ 
+ int host_picture_place(int window[2], int picture[4])
+ {
+-#if SDL_VERSION_ATLEAST(2, 0, 18)
++#if defined(__SWITCH__)
++    (void)window; (void)picture;
++#elif SDL_VERSION_ATLEAST(2, 0, 18)
+     SDL_Window *win = os_slot(0);
+     SDL_Renderer *ren = os_slot(1);
+     if (win && ren) {
+@@ -399,7 +532,11 @@ int host_gui_held(void)
+ 
+ void host_mouse_capture(int on)
+ {
++#ifdef __SWITCH__
++    (void)on;
++#else
+     SDL_SetRelativeMouseMode(on ? SDL_TRUE : SDL_FALSE);
++#endif
+ }
+ 
+ /* the program with a window counts nothing a game's going on depends on */
+diff --git a/port/src/host/settings.c b/port/src/host/settings.c
+index 6a8114f..e3cec67 100644
+--- a/port/src/host/settings.c
++++ b/port/src/host/settings.c
+@@ -68,7 +68,7 @@ static void cfg_load(void)
+         if (sscanf(line, "logo_3dfx=%d", &n) == 1) g_cfg.logo = n != 0;
+         if (sscanf(line, "starting_high=%d", &n) == 1) g_cfg.starting = n != 0;
+         if (sscanf(line,"backend=%63s",val)==1) {
+-            int b=!strcmp(val,"opengl")?OS_BACKEND_OPENGL:!strcmp(val,"metal")?OS_BACKEND_METAL:!strcmp(val,"cpu")?OS_BACKEND_CPU:OS_BACKEND_DEFAULT;
++            int b=!strcmp(val,"opengl")?OS_BACKEND_OPENGL:!strcmp(val,"metal")?OS_BACKEND_METAL:!strcmp(val,"cpu")?OS_BACKEND_CPU:!strcmp(val,"vulkan")?OS_BACKEND_VULKAN:OS_BACKEND_DEFAULT;
+             if(os_gpu_backend_available(b))g_cfg.backend=b;
+         }
+         if (sscanf(line, "game=%d", &n) == 1) g_cfg.game = n >= 1 && n <= 7 ? n : 1;
+@@ -106,7 +106,7 @@ void cfg_save(void)
+     for (int k = 0; k < 6; k++) if (g_cfg_key[k][0]) fprintf(f, "%s=%s\n", g_cfg_key_word[k], g_cfg_key[k]);
+     if (g_cfg.starting) fprintf(f, "starting_high=1\n");
+     if (g_cfg.game >= 2 && g_cfg.game <= 7) fprintf(f, "game=%d\n", g_cfg.game);
+-    if(os_gpu_backend_available(g_cfg.backend))fprintf(f,"backend=%s\n",g_cfg.backend==OS_BACKEND_OPENGL?"opengl":g_cfg.backend==OS_BACKEND_CPU?"cpu":"metal");
++    if(os_gpu_backend_available(g_cfg.backend))fprintf(f,"backend=%s\n",g_cfg.backend==OS_BACKEND_OPENGL?"opengl":g_cfg.backend==OS_BACKEND_CPU?"cpu":g_cfg.backend==OS_BACKEND_VULKAN || !os_gpu_backend_available(OS_BACKEND_METAL)?"vulkan":"metal");
+     fclose(f);
+ }
+ 
+diff --git a/port/src/host/source.c b/port/src/host/source.c
+index 0f62565..784162d 100644
+--- a/port/src/host/source.c
++++ b/port/src/host/source.c
+@@ -254,7 +254,7 @@ static int cue_open(os_disc *d, const char *path, char *why, size_t n)
+     /* its files are beside the sheet itself, wherever a link to it may lie */
+     char dir[1024];
+     snprintf(dir, sizeof dir, "%s", path);
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__SWITCH__)      /* (no links on the SD card) */
+     { char real[PATH_MAX]; if (realpath(path, real) && strlen(real) < sizeof dir) strcpy(dir, real); }
+ #endif
+     { char *slash = strrchr(dir, '/'); if (slash) *slash = 0; else strcpy(dir, "."); }
+diff --git a/port/src/host/switch2/shaders/compose.comp b/port/src/host/switch2/shaders/compose.comp
+new file mode 100644
+index 0000000..15e1467
+--- /dev/null
++++ b/port/src/host/switch2/shaders/compose.comp
+@@ -0,0 +1,25 @@
++#version 450
++// The game's own drawing over the card's finer picture.  Where `over` is 0 the scene is still
++// what shows: its own pixels, through the fade asked for (black becomes lo, white hi); any other
++// is the game's pixel, as it is, over two by two.
++layout(local_size_x = 16, local_size_y = 8) in;
++layout(std430, binding = 0) readonly buffer Fine { uint fine[]; };
++layout(std430, binding = 1) readonly buffer Over { uint over[]; };
++layout(std430, binding = 2) writeonly buffer Out { uint outp[]; };
++layout(push_constant) uniform P { uint width, height, lo, hi; } pc;     // the game's size
++vec3 rgb(uint c) { return vec3(float(c >> 16 & 255u), float(c >> 8 & 255u), float(c & 255u)); }
++void main()
++{
++    uvec2 at = gl_GlobalInvocationID.xy;
++    if (at.x >= 2u * pc.width || at.y >= 2u * pc.height) return;
++    uint here = at.y * 2u * pc.width + at.x;
++    uint c = over[(at.y >> 1) * pc.width + (at.x >> 1)];
++    if (c == 0u) {
++        c = fine[here];
++        if (pc.lo != 0xff000000u || pc.hi != 0xffffffffu) {
++            uvec3 v = uvec3(mix(rgb(pc.lo), rgb(pc.hi), rgb(c) / 255.0) + 0.5);
++            c = v.x << 16 | v.y << 8 | v.z;
++        }
++    }
++    outp[here] = c | 0xff000000u;
++}
+diff --git a/port/src/host/switch2/split.c b/port/src/host/switch2/split.c
+new file mode 100644
+index 0000000..67e0740
+--- /dev/null
++++ b/port/src/host/switch2/split.c
+@@ -0,0 +1,53 @@
++/*
++ * split.c - rows shared by two processors.  Making the game's picture out of the fine one and
++ * putting the game's drawing over it are the same work row by row: the upper half is done by a
++ * thread on another processor, the lower by whoever asks.  In the presenter's library: the
++ * thread outlives the game's parts, and is let go as the program ends.
++ */
++#include <switch.h>
++#include <SDL.h>
++#include <stdlib.h>
++#include "host/switch2/vkshow.h"
++
++static SDL_Thread *thread;
++static SDL_sem *wake, *done;
++static void (*job)(void *with, int from, int to);
++static void *job_with;
++static int job_to, ending, tried;
++
++static int SDLCALL work(void *none)
++{
++    (void)none;
++    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1u << 2);
++    for (;;) {
++        SDL_SemWait(wake);
++        if (ending) return 0;
++        job(job_with, 0, job_to);
++        SDL_SemPost(done);
++    }
++}
++
++static void end(void)
++{
++    if (!thread) return;
++    ending = 1;
++    SDL_SemPost(wake);
++    SDL_WaitThread(thread, NULL);
++    thread = NULL;
++}
++
++void vkshow_split(int rows, void (*run)(void *with, int from, int to), void *with)
++{
++    if (!tried) {
++        tried = 1;
++        wake = SDL_CreateSemaphore(0);
++        done = SDL_CreateSemaphore(0);
++        if (wake && done) thread = SDL_CreateThreadWithStackSize(work, "rows", 256 << 10, NULL);
++        if (thread) atexit(end);
++    }
++    if (!thread || rows < 64) { run(with, 0, rows); return; }
++    job = run; job_with = with; job_to = rows / 2;
++    SDL_SemPost(wake);
++    run(with, rows / 2, rows);
++    SDL_SemWait(done);
++}
+diff --git a/port/src/host/switch2/thread.c b/port/src/host/switch2/thread.c
+new file mode 100644
+index 0000000..85fdb9f
+--- /dev/null
++++ b/port/src/host/switch2/thread.c
+@@ -0,0 +1,43 @@
++/*
++ * thread.c - the second thread and its signal (host/thread.h), on Switch 2.
++ *
++ * SDL's by the way they are made, but with a stack of a size that is said (the system library's
++ * is 128 KB) and on a processor of their own: left alone every thread is put on the main one's,
++ * where a helper takes the game's time instead of giving it some.
++ */
++#include <switch.h>
++#include <SDL.h>
++#include <stdlib.h>
++
++#include "host/thread.h"
++
++typedef struct { int (*run)(void *with); void *with; int core; } begun;
++
++static int SDLCALL begin(void *given)
++{
++    const begun b = *(begun *)given;
++    (free)(given);
++    svcSetThreadCoreMask(CUR_THREAD_HANDLE, b.core, 1u << b.core);      /* (refused: it stays where it is) */
++    return b.run(b.with);
++}
++
++host_signal *host_signal_new(void)            { return (host_signal *)SDL_CreateSemaphore(0); }
++void         host_signal_free(host_signal *s) { SDL_DestroySemaphore((SDL_sem *)s); }
++void         host_signal_post(host_signal *s) { SDL_SemPost((SDL_sem *)s); }
++void         host_signal_wait(host_signal *s) { SDL_SemWait((SDL_sem *)s); }
++
++host_thread *host_thread_start(int (*run)(void *with), const char *name, void *with)
++{
++    static int next;
++    begun *b = (malloc)(sizeof *b);
++    if (!b) return NULL;
++    *b = (begun){ run, with, 1 + next++ % 2 };       /* (processors 1 and 2; the game is on 0) */
++    SDL_Thread *t = SDL_CreateThreadWithStackSize(begin, name, 1 << 20, b);
++    if (!t) (free)(b);
++    return (host_thread *)t;
++}
++
++void host_thread_join(host_thread *t)
++{
++    SDL_WaitThread((SDL_Thread *)t, NULL);
++}
+diff --git a/port/src/host/switch2/vkshow.c b/port/src/host/switch2/vkshow.c
+new file mode 100644
+index 0000000..0d63a4a
+--- /dev/null
++++ b/port/src/host/switch2/vkshow.c
+@@ -0,0 +1,428 @@
++/* OpenScreamer on Switch 2: the game's picture to the screen through Vulkan (OunceVK).
++ * No shaders: the picture is copied to an image and blitted, linearly filtered,
++ * into a 4:3 box.  Built as its OWN library: port.c puts the game's statics back
++ * between its parts, and these must stay. */
++#define VK_USE_PLATFORM_VI_NN 1
++#include <switch.h>
++#include <vulkan/vulkan.h>
++#include <SDL.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <stdlib.h>
++#include "common/glide/glide_vk_host.h"
++#include "host/switch2/vkshow.h"
++
++#define LOG VKSHOW_DIR "/vulkan.log"
++#define MAX_IMAGES 8
++#define SCR_W 1920
++#define SCR_H 1080
++
++static VkInstance inst;
++static VkSurfaceKHR surf;
++static VkPhysicalDevice phys;
++static VkDevice dev;
++static VkQueue queue;
++static VkSwapchainKHR chain;
++static VkImage screen[MAX_IMAGES];
++static VkSemaphore rendered[MAX_IMAGES];
++static uint32_t nscreen;
++static VkCommandPool pool;
++static VkCommandBuffer cmd;
++static VkSemaphore acquired;
++static VkFence done;
++static VkBuffer stage;
++static VkDeviceMemory stage_mem, pic_mem;
++static void *stage_ptr;
++static VkImage pic;
++static int pic_w, pic_h, have_w, have_h, ready, failed;
++static VkDeviceSize stage_size;
++
++static void say(const char *fmt, ...)
++{
++    FILE *f = fopen(LOG, "a");
++    if (!f) return;
++    va_list ap;
++    va_start(ap, fmt);
++    vfprintf(f, fmt, ap);
++    va_end(ap);
++    fputc('\n', f);
++    fclose(f);
++}
++
++/* a file of this name beside the log: a switch of the player's */
++int vkshow_asked(const char *name)
++{
++    char path[256];
++    snprintf(path, sizeof path, VKSHOW_DIR "/%s", name);
++    FILE *f = fopen(path, "r");
++    if (f) fclose(f);
++    return f != NULL;
++}
++
++#define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { say("%s: error %d", #x, r_); return 0; } } while (0)
++
++static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want)
++{
++    VkPhysicalDeviceMemoryProperties p;
++    vkGetPhysicalDeviceMemoryProperties(phys, &p);
++    for (uint32_t i = 0; i < p.memoryTypeCount; i++)
++        if ((bits >> i & 1) && (p.memoryTypes[i].propertyFlags & want) == want) return i;
++    return 0;
++}
++
++static int make_swapchain(void)
++{
++    VkSurfaceCapabilitiesKHR caps;
++    CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surf, &caps));
++    VkSurfaceFormatKHR fmts[32];
++    uint32_t n = 32;
++    vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &n, fmts);
++    if (!n) { say("no surface format"); return 0; }
++    VkSurfaceFormatKHR fmt = fmts[0];      /* a plain (not sRGB) one: the colours as the game gives them */
++    for (uint32_t i = 0; i < n; i++)
++        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM || fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) { fmt = fmts[i]; break; }
++    uint32_t count = caps.minImageCount < 3 ? 3 : caps.minImageCount;
++    if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
++    const VkSwapchainCreateInfoKHR ci = {
++        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
++        .surface = surf, .minImageCount = count,
++        .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
++        .imageExtent = { SCR_W, SCR_H }, .imageArrayLayers = 1,
++        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
++        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE,
++    };
++    CHECK(vkCreateSwapchainKHR(dev, &ci, NULL, &chain));
++    nscreen = MAX_IMAGES;
++    CHECK(vkGetSwapchainImagesKHR(dev, chain, &nscreen, screen));
++    say("swapchain %dx%d, %u images, format %d", SCR_W, SCR_H, nscreen, fmt.format);
++    return 1;
++}
++
++int vkshow_init(void)
++{
++    if (ready) return 1;
++    if (failed) return 0;
++    failed = 1;
++    mkdir(VKSHOW_DIR, 0777);
++    remove(LOG);
++    say("vulkan presenter: start");
++
++    const char *iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_NN_VI_SURFACE_EXTENSION_NAME };
++    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
++    const VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
++                                      .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext };
++    CHECK(vkCreateInstance(&ii, NULL, &inst));
++    nwindowSetDimensions(nwindowGetDefault(), SCR_W, SCR_H);
++    const VkViSurfaceCreateInfoNN si = { .sType = VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN, .window = nwindowGetDefault() };
++    CHECK(vkCreateViSurfaceNN(inst, &si, NULL, &surf));
++
++    uint32_t n = 1;
++    vkEnumeratePhysicalDevices(inst, &n, &phys);
++    if (!n) { say("no GPU"); return 0; }
++    const float prio = 1.0f;
++    const VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &prio };
++    const char *dext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
++    const VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
++                                    .enabledExtensionCount = 1, .ppEnabledExtensionNames = dext };
++    CHECK(vkCreateDevice(phys, &di, NULL, &dev));
++    vkGetDeviceQueue(dev, 0, 0, &queue);
++    if (!make_swapchain()) return 0;
++
++    const VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++                                         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
++    CHECK(vkCreateCommandPool(dev, &pi, NULL, &pool));
++    const VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
++                                             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
++    CHECK(vkAllocateCommandBuffers(dev, &ai, &cmd));
++    const VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
++    CHECK(vkCreateSemaphore(dev, &sem, NULL, &acquired));
++    for (uint32_t i = 0; i < nscreen; i++) CHECK(vkCreateSemaphore(dev, &sem, NULL, &rendered[i]));
++    const VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
++    CHECK(vkCreateFence(dev, &fi, NULL, &done));
++    ready = 1;
++    failed = 0;
++    say("ready");
++    return 1;
++}
++
++/* the staging buffer and the picture's image, made again when the size changes */
++static int make_picture(int w, int h)
++{
++    vkDeviceWaitIdle(dev);
++    if (pic) { vkDestroyImage(dev, pic, NULL); vkFreeMemory(dev, pic_mem, NULL); pic = VK_NULL_HANDLE; }
++    const VkDeviceSize need = (VkDeviceSize)w * h * 4;
++    VkMemoryRequirements req;
++    if (need > stage_size) {
++        if (stage) { vkDestroyBuffer(dev, stage, NULL); vkFreeMemory(dev, stage_mem, NULL); }
++        const VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need,
++                                        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
++        CHECK(vkCreateBuffer(dev, &bi, NULL, &stage));
++        vkGetBufferMemoryRequirements(dev, stage, &req);
++        const VkMemoryAllocateInfo mi = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
++            .memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
++        CHECK(vkAllocateMemory(dev, &mi, NULL, &stage_mem));
++        CHECK(vkBindBufferMemory(dev, stage, stage_mem, 0));
++        CHECK(vkMapMemory(dev, stage_mem, 0, VK_WHOLE_SIZE, 0, &stage_ptr));
++        stage_size = need;
++    }
++    const VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
++        .format = VK_FORMAT_B8G8R8A8_UNORM, .extent = { (uint32_t)w, (uint32_t)h, 1 }, .mipLevels = 1, .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT };
++    CHECK(vkCreateImage(dev, &ci, NULL, &pic));
++    vkGetImageMemoryRequirements(dev, pic, &req);
++    const VkMemoryAllocateInfo mi = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
++        .memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
++    CHECK(vkAllocateMemory(dev, &mi, NULL, &pic_mem));
++    CHECK(vkBindImageMemory(dev, pic, pic_mem, 0));
++    pic_w = w;
++    pic_h = h;
++    say("picture %dx%d", w, h);
++    return 1;
++}
++
++/* what the GPU put together (glide_vulkan.c); it lasts, for a picture may be shown again long after */
++static os_vk_buffer composed;
++static int from_composed;
++static os_vk glide;
++
++VkBuffer os_vk_picture(VkDeviceSize size)
++{
++    static VkDeviceSize have;
++    if (size > have) {
++        vkDeviceWaitIdle(dev);
++        if (have) os_vk_buffer_free(&glide, &composed);
++        from_composed = 0;
++        have = 0;
++        if (os_vk_buffer_make_local(&glide, &composed, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) { say("no memory for the picture"); return VK_NULL_HANDLE; }
++        have = size;
++    }
++    return composed.buffer;
++}
++
++void vkshow_composed(int w, int h)
++{
++    if (!vkshow_room(w, h)) return;
++    from_composed = 1;
++}
++
++uint32_t *vkshow_room(int w, int h)
++{
++    from_composed = 0;
++    if (!ready) return NULL;
++    vkWaitForFences(dev, 1, &done, VK_TRUE, UINT64_MAX);      /* the GPU has finished with the buffer */
++    if ((w != pic_w || h != pic_h || !pic) && !make_picture(w, h)) { ready = 0; return NULL; }
++    have_w = w;
++    have_h = h;
++    return stage_ptr;
++}
++
++void vkshow_upload(const uint32_t *argb, int w, int h)
++{
++    uint32_t *const to = vkshow_room(w, h);
++    if (to) memcpy(to, argb, (size_t)w * h * 4);
++}
++
++/* WHERE A PICTURE'S TIME GOES, for the log: waiting for the GPU, the game's size made of the fine
++   picture, the game's drawing put over it.  The rest of a picture is the game's own. */
++static double time_of[4];
++static Uint64 time_at;
++void os_vk_time(int what)
++{
++    const Uint64 now = SDL_GetPerformanceCounter();
++    if (what == 3) { time_of[3] += (double)(now - time_at); time_at = now; return; }
++    if (what > 0) time_of[what] += (double)(now - time_at);
++    time_at = now;
++}
++
++static void barrier(VkImage img, VkImageLayout from, VkImageLayout to)
++{
++    const VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++        .oldLayout = from, .newLayout = to,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
++}
++
++/*
++ * THE CONTROLLER'S MOTORS, told straight to the console (hid), not through SDL.  The game
++ * asks for two strengths, heavy and light; each Joy-Con's motor takes them as its low and
++ * high band.  A value holds until another is sent, so what the game has stopped asking for
++ * is stopped here (the race left while something shook).  A short shake as the first race
++ * begins says the motors answer; novibra.txt beside the log: none of it.
++ */
++static HidVibrationDeviceHandle rm_dev[2];
++static HidNpadIdType rm_id;
++static u32 rm_tag;
++static int rm_n, rm_tried, rm_on;
++static float rm_low, rm_high, rm_sent_low = -1.0f, rm_sent_high = -1.0f;
++static u64 rm_told, rm_hello;
++static float rm_side[2] = { 1.0f, 1.0f }, rm_sent_side[2] = { 1.0f, 1.0f };
++
++void vkshow_rumble_sides(float left, float right) { rm_side[0] = left; rm_side[1] = right; }
++
++static u64 rm_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000; }
++
++static int rm_open(void)
++{
++    const u32 hand = hidGetNpadStyleSet(HidNpadIdType_Handheld);
++    const HidNpadIdType id = hand ? HidNpadIdType_Handheld : HidNpadIdType_No1;
++    const u32 set = hand ? hand : hidGetNpadStyleSet(HidNpadIdType_No1);
++    if (!set) return 0;
++    const u32 tag = (set & HidNpadStyleTag_NpadHandheld) ? HidNpadStyleTag_NpadHandheld
++                  : (set & HidNpadStyleTag_NpadFullKey) ? HidNpadStyleTag_NpadFullKey
++                  : (set & HidNpadStyleTag_NpadJoyDual) ? HidNpadStyleTag_NpadJoyDual : (set & (0u - set));
++    if (rm_tried && tag == rm_tag && id == rm_id) return rm_n > 0;
++    const int n = (tag & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) ? 1 : 2;
++    const Result rc = hidInitializeVibrationDevices(rm_dev, n, id, (HidNpadStyleTag)tag);
++    say("rumble: %s, styles 0x%x, used 0x%x, %d motors, init 0x%x", hand ? "handheld" : "controller 1", set, tag, n, rc);
++    rm_tried = 1; rm_tag = tag; rm_id = id;
++    rm_n = R_SUCCEEDED(rc) ? n : 0;
++    return rm_n > 0;
++}
++
++static void rm_tick(void)
++{
++    if (!rm_on) return;
++    const u64 now = rm_ms();
++    float low = rm_low, high = rm_high;
++    float side[2] = { rm_side[0], rm_side[1] };
++    if (now - rm_told > 600) low = high = 0.0f;
++    if (now < rm_hello) { low = high = 0.6f; side[0] = side[1] = 1.0f; }
++    if (low == rm_sent_low && high == rm_sent_high && side[0] == rm_sent_side[0] && side[1] == rm_sent_side[1]) return;
++    if (!rm_open()) return;
++    HidVibrationValue v[2];
++    for (int i = 0; i < 2; i++) { const float s = rm_n == 2 ? side[i] : 1.0f; v[i].amp_low = low * s; v[i].freq_low = 160.0f; v[i].amp_high = high * s; v[i].freq_high = 320.0f; }
++    const Result rc = hidSendVibrationValues(rm_dev, v, rm_n);
++    static int said;
++    if (!said) { said = 1; say("rumble: first send 0x%x", rc); }
++    rm_sent_low = low; rm_sent_high = high; rm_sent_side[0] = side[0]; rm_sent_side[1] = side[1];
++}
++
++void vkshow_rumble(float low, float high)
++{
++    static int no = -1;
++    if (no < 0) no = vkshow_asked("novibra.txt");
++    if (no) return;
++    if (!rm_on) { rm_on = 1; rm_hello = rm_ms() + 300; }
++    rm_low = low; rm_high = high; rm_told = rm_ms();
++    rm_tick();
++}
++
++void vkshow_present(void)
++{
++    rm_tick();
++    /* there is no SDL window, so the system's "close" is asked for here */
++    if (!appletMainLoop()) {
++        SDL_Event ev;
++        memset(&ev, 0, sizeof ev);
++        ev.type = SDL_QUIT;
++        SDL_PushEvent(&ev);
++        return;
++    }
++    if (!ready || !have_w) return;
++    const Uint64 t0 = SDL_GetPerformanceCounter();
++    vkWaitForFences(dev, 1, &done, VK_TRUE, UINT64_MAX);
++    uint32_t i = 0;
++    VkResult r = vkAcquireNextImageKHR(dev, chain, UINT64_MAX, acquired, VK_NULL_HANDLE, &i);
++    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { say("acquire: error %d", r); ready = 0; return; }
++    vkResetFences(dev, 1, &done);
++
++    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++                                             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
++    vkResetCommandBuffer(cmd, 0);
++    vkBeginCommandBuffer(cmd, &begin);
++    barrier(pic, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    const VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                                     .imageExtent = { (uint32_t)have_w, (uint32_t)have_h, 1 } };
++    vkCmdCopyBufferToImage(cmd, from_composed ? composed.buffer : stage, pic, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++    barrier(pic, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++
++    barrier(screen[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
++    const VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++    vkCmdClearColorImage(cmd, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
++    barrier(screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    const int bw = SCR_H * 4 / 3, x0 = (SCR_W - bw) / 2;     /* 4:3, as the game was meant to be shown */
++    static int sharp = -1;
++    if (sharp < 0) sharp = vkshow_asked("pixel.txt");
++    const VkImageBlit blit = {
++        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .srcOffsets = { { 0, 0, 0 }, { have_w, have_h, 1 } },
++        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .dstOffsets = { { x0, 0, 0 }, { x0 + bw, SCR_H, 1 } },
++    };
++    vkCmdBlitImage(cmd, pic, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, sharp ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
++    barrier(screen[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++    vkEndCommandBuffer(cmd);
++
++    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
++    const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired,
++        .pWaitDstStageMask = &wait, .commandBufferCount = 1, .pCommandBuffers = &cmd,
++        .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[i] };
++    r = vkQueueSubmit(queue, 1, &si, done);
++    if (r != VK_SUCCESS) { say("submit: error %d", r); ready = 0; return; }
++    const VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
++        .pWaitSemaphores = &rendered[i], .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &i };
++    r = vkQueuePresentKHR(queue, &pi);
++    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { say("present: error %d", r); ready = 0; return; }
++
++    static unsigned frames;
++    static double sum;
++    static Uint64 since;
++    if (!since) since = t0;
++    sum += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
++    if (++frames % 600 == 0) { const Uint64 t1 = SDL_GetPerformanceCounter(); say("frame %u: %.1f frames a second, present+vsync %.1f ms (mean)", frames, 600.0 * (double)SDL_GetPerformanceFrequency() / (double)(t1 - since), sum / 600.0); sum = 0.0; const Uint64 was = since; since = t1;
++        const double ms = 1000.0 / (double)SDL_GetPerformanceFrequency() / 600.0;
++        say("  of it: GPU %.1f ms, read %.1f ms, overlay %.1f ms, all else %.1f ms", time_of[1] * ms, time_of[2] * ms, time_of[3] * ms, 600.0 * ms * (double)(t1 - was) / 600.0 - (time_of[1] + time_of[2] + time_of[3]) * ms);
++        memset(time_of, 0, sizeof time_of); }
++}
++
++
++/*
++ * THE DEVICE FOR 3DFX (common/glide/glide_vk_host.h): the presenter's own, shared by every card
++ * the game opens (the scene's and the dashboard needle's).  All of it is on the game's one
++ * thread, so the queue needs no lock.
++ */
++static int glide_state;                 /* 1 ready, -1 there is none */
++
++void *os_vk_open(char *error, size_t capacity)
++{
++    const char *missing = "";
++    if (!ready && !vkshow_init()) {
++        if (error && capacity) snprintf(error, capacity, "Vulkan did not start: see " LOG);
++        return NULL;
++    }
++    if (!glide_state) {
++        glide = (os_vk){ .gpu = phys, .device = dev, .queue = queue, .family = 0 };
++        glide_state = os_vk_load(&glide, inst, vkGetInstanceProcAddr, vkGetDeviceProcAddr, &missing) ? 1 : -1;
++        say(glide_state > 0 ? "3dfx: the GPU draws%s" : "3dfx: Vulkan has no %s", missing);
++    }
++    if (glide_state > 0) return &glide;
++    if (error && capacity) snprintf(error, capacity, "this Vulkan lacks a function: see " LOG);
++    return NULL;
++}
++void os_vk_close(void *context) { (void)context; }
++const os_vk *os_vk_take(void *context) { return context == &glide && glide_state > 0 && ready ? &glide : NULL; }
++VkResult os_vk_submit(void *context, const VkSubmitInfo *work, VkFence fence)
++{
++    (void)context;
++    const VkResult r = vkQueueSubmit(queue, 1, work, fence);
++    if (r != VK_SUCCESS) say("3dfx: submit: error %d", r);
++    return r;
++}
++
++/* the 3D twice as wide and high as the game's (lores.txt in the folder: as the game's) */
++unsigned os_vk_fine(void)
++{
++    static int low = -1;
++    if (low < 0) { low = vkshow_asked("lores.txt"); say("3dfx: the scene at %s", low ? "640x480" : "1280x960"); }
++    return low ? 1 : 2;
++}
+diff --git a/port/src/host/switch2/vkshow.h b/port/src/host/switch2/vkshow.h
+new file mode 100644
+index 0000000..51ea0bb
+--- /dev/null
++++ b/port/src/host/switch2/vkshow.h
+@@ -0,0 +1,18 @@
++/* vkshow.h - Switch 2: the picture to the screen through Vulkan, and the Joy-Cons' motors */
++#ifndef OPENSCREAMER_VKSHOW_H
++#define OPENSCREAMER_VKSHOW_H
++#include <stdint.h>
++/* everything of the program's is in this one folder of the SD card */
++#define VKSHOW_DIR "sdmc:/switch/openscreamer-rally"
++int  vkshow_init(void);
++void vkshow_upload(const uint32_t *argb, int w, int h);
++uint32_t *vkshow_room(int w, int h);      /* where the next picture goes, to be written there: NULL, none */
++void os_vk_time(int what);               /* the log: 0 the GPU is waited for, 1 .. 3 what came before is done */
++/* `run` over the rows 0 .. rows - 1, a half of them on another processor; back when all is done */
++void vkshow_composed(int w, int h);      /* the next picture is the one the GPU has put together (os_vk_picture) */
++void vkshow_split(int rows, void (*run)(void *with, int from, int to), void *with);
++void vkshow_present(void);
++void vkshow_rumble(float low, float high);
++void vkshow_rumble_sides(float left, float right);
++int  vkshow_asked(const char *name);     /* there is a file of this name in the folder */
++#endif
+diff --git a/port/src/launcher/launcher_pages.c b/port/src/launcher/launcher_pages.c
+index 86c4e66..f936fdd 100644
+--- a/port/src/launcher/launcher_pages.c
++++ b/port/src/launcher/launcher_pages.c
+@@ -315,6 +315,9 @@ int launcher_enter(int page, int row, const s1_menu_item *it)
+         if(launcher_line_version(it->line)){version_turn(launcher_line_version(it->line),1);return page;}
+         if(it->line==LAUNCH_LINE_BACKEND) {
+             int next=g_launch.backend==OS_BACKEND_METAL?OS_BACKEND_OPENGL:g_launch.backend==OS_BACKEND_OPENGL?OS_BACKEND_CPU:OS_BACKEND_METAL;
++#ifdef __SWITCH__
++            next=g_launch.backend==OS_BACKEND_VULKAN?OS_BACKEND_CPU:OS_BACKEND_VULKAN;
++#endif
+             if(!os_gpu_backend_available(next))return page;
+             g_launch.backend=next;
+         }
+diff --git a/port/src/launcher/launcher_settings.c b/port/src/launcher/launcher_settings.c
+index 0c5986d..4e6c84c 100644
+--- a/port/src/launcher/launcher_settings.c
++++ b/port/src/launcher/launcher_settings.c
+@@ -24,7 +24,7 @@ s1_menu_item g_page_game[6];
+ s1_menu_item g_page_launch_options[LAUNCH_OPTIONS_MOST];
+ /* the options' lines, all of them, and the first that is shown */
+ const char *launcher_backend_word(int backend)
+-{ return backend==OS_BACKEND_CPU?"CPU":backend==OS_BACKEND_OPENGL?"OPENGL":"METAL"; }
++{ return backend==OS_BACKEND_CPU?"CPU":backend==OS_BACKEND_VULKAN?"VULKAN":backend==OS_BACKEND_OPENGL?"OPENGL":"METAL"; }
+ static const int g_options_line[LAUNCH_OPTIONS_MOST]={74,75,76,LAUNCH_LINE_FRAMES,81,82,LAUNCH_LINE_NETWORK,LAUNCH_LINE_VERSION+1,LAUNCH_LINE_VERSION+2,LAUNCH_LINE_VERSION+3,LAUNCH_LINE_MUSIC,
+  LAUNCH_LINE_MIXER,LAUNCH_LINE_MIXER+1,LAUNCH_LINE_MIXER+2,LAUNCH_LINE_LOGO,LAUNCH_LINE_BACKEND,78};
+ static int g_options_top;
+@@ -110,6 +110,9 @@ void launcher_settings_load(void)
+  for(size_t i=0;i<OS_LAUNCH_PROFILES;i++)if(os_launch_profiles[i].saved_id==g_cfg.game) {
+   g_launch.colors=os_launch_profiles[i].highcolor;g_launch.renderer=os_launch_profiles[i].renderer;
+  }
++#ifdef __SWITCH__
++ g_launch.res=g_launch.colors=g_launch.renderer=1;          /* (until something else is chosen) */
++#endif
+  char path[1024],line[1000];
+  snprintf(path,sizeof path,"%s/launcher.cfg",os_home_dir());
+  FILE*f=fopen(path,"r");
+diff --git a/port/src/screamerrally/sr_race.c b/port/src/screamerrally/sr_race.c
+index 89f052a..f5653cf 100644
+--- a/port/src/screamerrally/sr_race.c
++++ b/port/src/screamerrally/sr_race.c
+@@ -62,6 +62,7 @@
+ #include "screamerrally/sr_sim_drive.h"
+ #include "screamerrally/sr_sim_laps.h"
+ #include "screamerrally/sr_sim_smoke.h"
++#include "common/rumble.h"
+ #include "screamerrally/sr_sound.h"
+ #include "screamerrally/sr_world_path.h"
+ 
+@@ -177,6 +178,9 @@ static camera sr_scene_camera(const sr_host_camera *chase,float alpha)
+     return out;
+ }
+ 
++typedef struct sr_race sr_race;
++static void sr_look_around(const sr_race *r,camera *view);
++
+ /* STARTL 0x6d720 copies every second source column, from right to left
+  * in the main picture. The camera extent at 0x139cf is also the row count. */
+ static void sr_render_mirror(const camera *rear,const sky *backdrop)
+@@ -271,7 +275,7 @@ static void sr_battle_render_views(const camera views[2],const sky *backdrop,
+  * began with, the car driven and its cameras, the clocks, what is held and what is paused -- is
+  * this record: memory of the part, made when it begins and gone with it (engine/flow.h).
+  */
+-typedef struct {
++typedef struct sr_race {
+     int argc,arg_track;                     /* the part's arguments, as far as they are numbers: how many, and the circuit */
+     int stage;                              /* which piece of a turn is next (sr_race_step) */
+     int started;                            /* the linked machines' race: its first word is out */
+@@ -1114,6 +1118,7 @@ static int sr_race_turn(sr_race *r)
+         }
+     }
+     if(r->between && !r->paused)between_show(sr_race_way(r));
++    if(!r->shot)sr_look_around(r,&cam);
+     g_rally_race_projection = r->original_projection;
+     g_hide=r->drive_mode && (r->between?r->chase.previous_view:r->chase.view)==2 && !getenv("OS_RALLY_SHOT_CAMERA")?g_car+r->chase.trackside.followed:NULL;
+     if(r->battle){
+@@ -1146,10 +1151,149 @@ static int sr_race_turn(sr_race *r)
+     return SR_GO;
+ }
+ 
++/*
++ * RUMBLE (the port's own), as Screamer 2's on this console: a knock is felt in the hand it comes
++ * from -- from the flank nearly all in that one --, rough ground under the wheels of either side
++ * in that side's, and in both a slide, hard braking, a landing and a tick at each gear.  rumble.txt
++ * in the program's folder: the strength in percent.  Nothing in replays, pauses or the demo.
++ */
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++static float sr_rumble_strength(void)
++{
++    static float strength=-1.f;
++    if(strength<0.f){
++        int a=100;
++        FILE *f=fopen(VKSHOW_DIR "/rumble.txt","r");
++        if(f){if(fscanf(f,"%d",&a)!=1)a=100;fclose(f);}
++        strength=(float)(a<0?0:a>300?300:a)/100.f;
++    }
++    return strength;
++}
++#else
++static float sr_rumble_strength(void){return 1.f;}
++static void vkshow_rumble_sides(float left,float right){(void)left;(void)right;}
++#endif
++/* wheels 0, 1 are the left ones, 2, 3 the right */
++static void sr_rumble(sr_race *r)
++{
++    static unsigned seen;
++    static int gear=-1;
++    static float kick_side[2]={1.f,1.f};
++    const int driving=sr_session_on && r->drive_mode && !r->demo && !r->paused && !r->pause_screen.active &&
++                      !(sr_ui && sr_ui->order.replay) && !(sr_race_session.timing[sr_race_session.own].flags&1);
++    if(driving && sr_race_session.frames!=seen){
++        const sr_session *s=&sr_race_session;
++        const sr_drive *d=s->car+s->own;
++        const sr_body *b=&d->body;
++        seen=s->frames;
++        rumble_fade(s->time.step);
++        float v=fabsf(b->speed)/120.f;
++        if(v>1.f)v=1.f;
++        if(gear>=0 && d->engine.gear!=gear){
++            if(g_kick.low<=.45f)kick_side[0]=kick_side[1]=1.f;
++            rumble_kick(.45f,.3f,.07f);
++        }
++        gear=d->engine.gear;
++        if(s->surface_audio[s->own].landed){
++            if(g_kick.low<=.6f)kick_side[0]=kick_side[1]=1.f;
++            rumble_kick(.6f,.3f,.08f);
++        }
++        float k=0.f,other=.1f;
++        int hand=0;
++        if(d->wall.touching && d->wall.impact>50.f){
++            k=d->wall.impact/6000.f;
++            hand=d->wall.wheel>=2?1:-1;
++            if(d->wall.damage_side&1)other=.45f;            /* (nose or tail on, not the flank) */
++        }
++        if(sr_session_pair_sample(s)>=0){
++            /* where the cars met, from the middle of this one: along it and across it */
++            float along=0,across=0,length=0,width=0;
++            for(int i=0;i<3;i+=2){
++                const float to=s->impact.point[i]-(float)b->position[i];
++                const float side=(b->corner[2][i]+b->corner[3][i]-b->corner[0][i]-b->corner[1][i])*.5f;
++                const float ahead=(b->corner[0][i]+b->corner[2][i]-b->corner[1][i]-b->corner[3][i])*.5f;
++                across+=to*side;width+=side*side;along+=to*ahead;length+=ahead*ahead;
++            }
++            across=width>0?across/width:0;along=length>0?along/length:0;
++            const float hit=fabsf(s->impact.impulse)/6000.f;
++            if(hit+.3f>k){k=hit+.3f;hand=across>0?1:-1;other=fabsf(along)>fabsf(across)?.45f:.1f;}
++        }
++        if(k>0.f){
++            if(k>1.f)k=1.f;
++            if(.2f+.8f*k>=g_kick.low){
++                kick_side[0]=hand>0?other:1.f;
++                kick_side[1]=hand<0?other:1.f;
++            }
++            rumble_kick(.2f+.8f*k,.2f+.5f*k,.05f+.15f*k);
++        }
++        float both_low=0.f,both_high=0.f;
++        const float slide=(.93f-d->grip)*10.f;             /* (on loose ground every bend slides a little: only a real slide is felt) */
++        if(d->suspension.grounded>0 && slide>.45f)both_high+=.25f+.3f*(slide>1.f?1.f:slide);
++        float brake=d->engine.front_brake+d->engine.rear_brake;
++        if(brake>1.f)brake=1.f;
++        if(d->suspension.grounded>0 && brake>.5f && v>.25f){both_low+=.18f*brake*v;both_high+=.22f*brake*v;}
++        /* how rough the ground is under each wheel; what all four have is the road, and felt little */
++        static const float level[6]={0.f,.1f,.3f,.6f,1.f,.05f};
++        float rough[4],least=1.f;
++        for(int w=0;w<4;w++){
++            const int kind=d->contact[w].kind;
++            const int n=kind>=0 && kind<SR_SURFACES?d->track.surface[kind].roughness:0;
++            rough[w]=n>=0 && n<6?level[n]:0.f;
++            if(rough[w]<least)least=rough[w];
++        }
++        const float jolt=(float)(((b->position[0]+b->position[2])>>6)&15)/15.f;
++        float low[2],high[2];
++        for(int h=0;h<2;h++){
++            const float over=rough[2*h]+rough[2*h+1]-2.f*least;
++            const float g=v>.02f && d->suspension.grounded>0?(over*.6f+least*.3f)*v:0.f;
++            low[h]=both_low+g*(.3f+.5f*jolt)+g_kick.low*kick_side[h];
++            high[h]=both_high+g*.15f+g_kick.high*kick_side[h];
++        }
++        const float strength=sr_rumble_strength();
++        const float top_low=fmaxf(low[0],low[1])*strength,top_high=fmaxf(high[0],high[1])*strength;
++        g_rumble_low=top_low>1.f?1.f:top_low;
++        g_rumble_high=top_high>1.f?1.f:top_high;
++        const float left=low[0]+high[0],right=low[1]+high[1],most=fmaxf(left,right);
++        vkshow_rumble_sides(most>0.f?left/most:1.f,most>0.f?right/most:1.f);
++    }
++    if(!driving)gear=-1;
++    rumble_show(driving);
++}
++
++/*
++ * LOOK AROUND with the right stick, as in Screamer 2 on this console: down is behind, left and
++ * right the sides, up nothing; let go and the view is the road's again.  In the two
++ * views from behind the car, and in the picture alone: the game's own camera is not touched.
++ */
++static void sr_look_around(const sr_race *r,camera *view)
++{
++    static float turn;
++    static uint32_t before;
++    const uint32_t now=(uint32_t)host_ms();
++    float dt=(float)(now-before)/1000.f,x=0,y=0,want=0;
++    before=now;
++    if(dt>.1f)dt=.1f;
++    controls_right_stick(&x,&y);
++    if(x*x+y*y>.16f){                       /* the way it is pushed most: behind, or one of the sides */
++        if(fabsf(x)>=fabsf(y))want=x>0?1.57079637f:-1.57079637f;
++        else if(y>0)want=3.14159274f;
++    }
++    turn=wrap_pi(turn+wrap_pi(want-turn)*(1.f-expf(-18.f*dt)));
++    const int v=r->between?r->chase.previous_view:r->chase.view;
++    if(!r->drive_mode || r->demo || r->battle || (v!=3 && v!=6) || fabsf(turn)<.002f)return;
++    const scene_object *car=g_car+r->chase.trackside.followed;
++    const float dx=view->x-car->x,dy=view->y-car->y,c=cosf(-turn),s=sinf(-turn);
++    view->x=car->x+dx*c-dy*s;
++    view->y=car->y+dx*s+dy*c;
++    view->yaw-=turn;
++}
++
+ /* second piece: what lies over the scene (the attract race's emblems and credits, or the race
+    screen, the pause), and the picture handed over */
+ static int sr_race_overlay(sr_race *r)
+ {
++    if(!r->shot)sr_rumble(r);
+     if(r->demo){
+         sr_attract_draw(&r->overlay,r->credits);
+         const char *captures=getenv("OS_RALLY_ATTRACT_CAPTURES");
