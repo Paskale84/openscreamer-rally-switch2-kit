@@ -1,5 +1,5 @@
 diff --git a/port/CMakeLists.txt b/port/CMakeLists.txt
-index 8aa2493..b9b0612 100644
+index 8aa2493..afc7379 100644
 --- a/port/CMakeLists.txt
 +++ b/port/CMakeLists.txt
 @@ -219,6 +219,15 @@ if(OS_LIBRETRO)
@@ -79,13 +79,38 @@ index 8aa2493..b9b0612 100644
 +  add_executable(openscreamer-rally ${CMAKE_CURRENT_BINARY_DIR}/stub.c)
 +  target_link_directories(openscreamer-rally PRIVATE ${SDL2_STATIC_LIBRARY_DIRS})
 +  target_link_libraries(openscreamer-rally PRIVATE -Wl,--whole-archive openscreamer -Wl,--no-whole-archive vkshow ${OS_DISC_LIBS} ${SDL2_STATIC_LDFLAGS} m)
-+  nx_generate_nacp(openscreamer-rally.nacp NAME "OpenScreamer Rally" AUTHOR "Paskale84 & Claude - thanks Zer0one, ItsDanik, ouncebrew" VERSION "0.3.0")
++  nx_generate_nacp(openscreamer-rally.nacp NAME "OpenScreamer Rally" AUTHOR "Paskale84 & Claude - thanks Zer0one, ItsDanik, ouncebrew" VERSION "0.4.5")
 +  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../switch2/icon.jpg)
 +    nx_create_nro(openscreamer-rally NACP openscreamer-rally.nacp ICON ${CMAKE_CURRENT_SOURCE_DIR}/../switch2/icon.jpg)
 +  else()
 +    nx_create_nro(openscreamer-rally NACP openscreamer-rally.nacp)
 +  endif()
 +endif()
+diff --git a/port/src/common/draw_projection.h b/port/src/common/draw_projection.h
+index 51b998c..8c3c35e 100644
+--- a/port/src/common/draw_projection.h
++++ b/port/src/common/draw_projection.h
+@@ -20,6 +20,11 @@ static inline void project_words(int64_t vx,int64_t vy,int64_t depth,
+ {
+     int64_t reciprocal=0x800000/depth;
+     int64_t dx=(int64_t)(int32_t)(vx*reciprocal)*scale;
++    int64_t dy=(int32_t)(-vy*reciprocal);
++#ifdef __SWITCH__
++    /* further than the game ever drew the whole reciprocal is too coarse (59 at 140000): the corners would jump */
++    if(depth>65536){ dx=vx*0x800000/depth*scale; dy=-vy*0x800000/depth; }
++#endif
+     int64_t pos=dx+(160*scale-1)*65536;
+     if(check_overflow && (dx<INT32_MIN || dx>INT32_MAX || pos<INT32_MIN || pos>INT32_MAX)){
+         xy[0]=xy[1]=4096;
+@@ -27,7 +32,7 @@ static inline void project_words(int64_t vx,int64_t vy,int64_t depth,
+     }
+     int shift=(scale==2?15:16)+mirror;
+     xy[0]=(int32_t)pos>>16;
+-    xy[1]=(int16_t)(centre+((int32_t)(-vy*reciprocal)>>shift));
++    xy[1]=(int16_t)(centre+((int32_t)dy>>shift));
+ }
+ 
+ /* a vertex's row from the eye line in 320 x 200 (STARTL 0x83428) */
 diff --git a/port/src/common/glide/glide_compose_spv.h b/port/src/common/glide/glide_compose_spv.h
 new file mode 100644
 index 0000000..c8422d6
@@ -778,7 +803,7 @@ index 8907e83..32f33f3 100644
  extern int g_hud_top, g_hud_bot;
  extern int g_clip[4];
 diff --git a/port/src/common/raster.c b/port/src/common/raster.c
-index 08fb515..a08037c 100644
+index 08fb515..fe09ff4 100644
 --- a/port/src/common/raster.c
 +++ b/port/src/common/raster.c
 @@ -17,6 +17,7 @@
@@ -827,6 +852,131 @@ index 08fb515..a08037c 100644
      g_tri_n = 0;
  }
  
+@@ -892,7 +904,15 @@ void raster_flush(void)
+ void raster_list(const tri_job *j)
+ {
+     if (os_renderer()) {
++#ifdef __SWITCH__
++        if (g_tri_n == TRI_LIST) {              /* (a piece less in the picture rather than the end of the game) */
++            static int told;
++            if (!told) { told = 1; fprintf(stderr, "note: more than %d triangles in a picture\n", TRI_LIST); }
++            return;
++        }
++#else
+         if (g_tri_n == TRI_LIST) glide_fail("frame triangle capacity exceeded");
++#endif
+         g_tri[g_tri_n++] = *j;
+         if (!g_tri_listing) glide_flush();
+         return;
+diff --git a/port/src/common/raster.h b/port/src/common/raster.h
+index 1c78a0f..75f1130 100644
+--- a/port/src/common/raster.h
++++ b/port/src/common/raster.h
+@@ -59,7 +59,11 @@ typedef struct {
+  * helper thread and what it waits on outlive the parts of the program
+  * (os_slot 3): everything else here is put back with the rest.
+  */
++#ifdef __SWITCH__
++#define TRI_LIST 49152                      /* (Screamer 2 is drawn without a far plane there: s2_race_setup.c) */
++#else
+ #define TRI_LIST 12288
++#endif
+ /*
+  * LANES: four, every fourth row of the picture each.  A lane is the whole
+  * list filled in order for its rows, by whichever thread has taken it for the
+diff --git a/port/src/common/rumble.c b/port/src/common/rumble.c
+index 17621b9..f9a8173 100644
+--- a/port/src/common/rumble.c
++++ b/port/src/common/rumble.c
+@@ -36,6 +36,25 @@
+  * OS_RUMBLE_GAIN=x multiplies it; OS_RUMBLELOG=1 prints
+  * what is sent.
+  */
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++float rumble_strength(void)
++{
++    static float strength = -1.0f;
++    if (strength < 0.0f) {
++        int a = 100;
++        FILE *f = fopen(VKSHOW_DIR "/rumble.txt", "r");
++        if (f) { if (fscanf(f, "%d", &a) != 1) a = 100; fclose(f); }
++        strength = (float)(a < 0 ? 0 : a > 300 ? 300 : a) / 100.0f;
++    }
++    return strength;
++}
++void rumble_sides(float left, float right) { vkshow_rumble_sides(left, right); }
++#else
++float rumble_strength(void) { return 1.0f; }
++void rumble_sides(float left, float right) { (void)left; (void)right; }
++#endif
++
+ struct kick g_kick;
+ float g_rumble_low, g_rumble_high;
+ 
+diff --git a/port/src/common/rumble.h b/port/src/common/rumble.h
+index bb4e346..f89aadd 100644
+--- a/port/src/common/rumble.h
++++ b/port/src/common/rumble.h
+@@ -9,6 +9,8 @@ void rumble_kick(float low, float high, float seconds);
+ void rumble_fade(float dt);
+ void rumble_give(float low, float high);
+ void rumble_show(int driving);
++float rumble_strength(void);                    /* rumble.txt in the program's folder: percent (Switch 2; else 1) */
++void rumble_sides(float left, float right);     /* each hand's share of the two (Switch 2; else nothing) */
+ 
+ struct os_state;
+ void rumble_state_list(struct os_state *io);   /* the rumble's part of a game's state (engine/state.h) */
+diff --git a/port/src/common/view.c b/port/src/common/view.c
+index e70bd7e..ebf621b 100644
+--- a/port/src/common/view.c
++++ b/port/src/common/view.c
+@@ -21,6 +21,7 @@ float g_cy = 130.0f;   /* the projection's centre row */
+ int   g_vh = 200;      /* rows of the screen the 3D view covers */
+ float g_drawdist = DRAWDIST_FAR;
+ float g_far_z;                 /* the far plane's depth; 0 = none */
++float g_game_far;              /* Screamer 2: the depth of the game's top detail, whatever g_far_z is */
+ int   g_detail = 2;            /* 0 LOW, 1 MID, 2 HI (the game's default), 3 ULTRA */
+ 
+ float g_focal_x, g_focal_y;
+diff --git a/port/src/common/view.h b/port/src/common/view.h
+index b5a9a76..9c4c86a 100644
+--- a/port/src/common/view.h
++++ b/port/src/common/view.h
+@@ -49,6 +49,7 @@ extern float g_cy;
+ extern int g_vh;
+ extern float g_drawdist;
+ extern float g_far_z;
++extern float g_game_far;
+ extern int g_detail;
+ extern float g_focal_x, g_focal_y;
+ extern float g_lens_back, g_near_z;
+diff --git a/port/src/engine/flow.c b/port/src/engine/flow.c
+index 034c797..b3b93ee 100644
+--- a/port/src/engine/flow.c
++++ b/port/src/engine/flow.c
+@@ -93,7 +93,11 @@ _Noreturn void os_fail(const char *text)
+ 
+ int os_flow_due(void)
+ {
++#ifdef __SWITCH__
++    return os_both_games() && !getenv("OS_GAME_CHOSEN") ? OS_ENGINE_LAUNCHER : os_game();     /* (host/session.c: the host's own page) */
++#else
+     return launcher_due() ? OS_ENGINE_LAUNCHER : os_game();
++#endif
+ }
+ 
+ /* back to the launcher when a game it started is left: its part is the next, if there is one */
+@@ -104,7 +108,9 @@ void os_return_to_launcher(void)
+     unsetenv("OS_INTRO");
+     unsetenv("OS_INTRO_DONE");
+     unsetenv("OS_LOGO_DONE");
++#ifndef __SWITCH__                          /* (there the page is nobody's game: nothing is to be looked through for it) */
+     if (!os_select_game(OS_GAME_SCREAMER)) os_fail(NULL);
++#endif
+     os_select_renderer(0, 0);
+     os_next(1, NULL, NULL);
+ }
 diff --git a/port/src/host/control_choice.c b/port/src/host/control_choice.c
 index ee5cf00..2d517cc 100644
 --- a/port/src/host/control_choice.c
@@ -886,8 +1036,20 @@ index c40d656..7907739 100644
  /* the keys START and BACK are (0: none) -- ENTER and ESC unless the program says otherwise:
     in a race START is PAUSE (the game's pause screen, and out of it again) */
  void controls_start_back(int start, int back);
+diff --git a/port/src/host/host.h b/port/src/host/host.h
+index 3fc3270..bca447a 100644
+--- a/port/src/host/host.h
++++ b/port/src/host/host.h
+@@ -57,6 +57,7 @@ int  host_no_screen(void);
+    (os_fail(NULL)).  A test that asked for no screen has a window nothing is seen in, and only
+    host_window_there says so. */
+ int  host_window(void);
++int  host_choose(const char *const *names, int n, int at);   /* Switch 2: a page with these to choose from: which, -1: left */
+ int  host_window_there(void);           /* there is one that shows pictures (it is not made here) */
+ void host_window_close(void);
+ void host_title(const char *text);
 diff --git a/port/src/host/port.c b/port/src/host/port.c
-index 54b2d5b..1a4aa70 100644
+index 54b2d5b..1a95733 100644
 --- a/port/src/host/port.c
 +++ b/port/src/host/port.c
 @@ -48,6 +48,32 @@ extern const struct mach_header_64 __dso_handle;
@@ -960,7 +1122,7 @@ index 54b2d5b..1a4aa70 100644
 +{
 +    const int here = which_game(dir);
 +    if (here && !found[here][0] && strlen(dir) < 700) strcpy(found[here], dir);
-+    DIR *d = here ? NULL : opendir(dir);
++    DIR *d = here && deep ? NULL : opendir(dir);
 +    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
 +        char path[700];
 +        if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
@@ -1019,12 +1181,23 @@ index 54b2d5b..1a4aa70 100644
                  if (is_dir(cand) && which_game(cand) == g) snprintf(found[g], 700, "%s", cand);
              }
 +#ifdef __SWITCH__
-+        if (!found[1][0] && !found[2][0] && !found[3][0]) switch_find(exe, 0, found);
++        if (!found[2][0] || !found[3][0]) switch_find(exe, 0, found);
 +#endif
          /* THE VERSIONS FOUND of each game (os_versions_from, os_game_places: the core finds them by the same
             two).  A game is a folder or an archive of its versions, and the two are one thing in two forms -- an
             archive unpacked into a folder is that archive.  The places, in the one order they are read in: the
-@@ -1015,6 +1097,17 @@ int os_init(int argc, char **argv)
+@@ -966,6 +1048,10 @@ int os_init(int argc, char **argv)
+             if (K->nchoice[g]) snprintf(found[g], sizeof found[g], "%s", K->choice[g][K->chosen[g]].path);
+             more |= K->nchoice[g] > 1;
+         }
++#ifdef __SWITCH__
++        found[1][0] = 0;                    /* (this program is Screamer 2's and Rally's: Screamer is not offered) */
++        if (!game) game = found[2][0] ? 2 : 3, K->both = found[2][0] && found[3][0];
++#endif
+         /* no -game: the one that is there; both there: Screamer (the choice between them is the menu's) */
+         if (!game) { K->both = more || (found[1][0]!=0)+(found[2][0]!=0)+(found[3][0]!=0)>1; game = found[1][0] ? 1 : found[2][0] ? 2 : found[3][0] ? 3 : 1; }
+         for(int g=1;g<=3;g++)snprintf(K->found[g],sizeof K->found[g],"%s",found[g]);
+@@ -1015,6 +1101,17 @@ int os_init(int argc, char **argv)
      }
  #ifdef _WIN32
      win_output();
@@ -1042,13 +1215,13 @@ index 54b2d5b..1a4aa70 100644
  #endif
      if (!K->src && stat(K->data, &(struct stat){ 0 }) == 0) {         /* something is there, and it is nothing that is read: said as the source says it */
          char why[500] = "", text[1400];
-@@ -1041,10 +1134,25 @@ int os_init(int argc, char **argv)
+@@ -1041,13 +1138,31 @@ int os_init(int argc, char **argv)
          char text[1200];
          snprintf(text, sizeof text, "openscreamer: no game at \"%s\".\n"
                   "Name the game's folder (with DATA and GFX) with -data DIR, or put it next to the program as \"screamer\".\n", K->data);
 +#ifdef __SWITCH__
-+        host_error(text, "SCREAMER RALLY WAS NOT FOUND ON THE SD CARD.\n\nPUT IN THE FOLDER\nSWITCH/OPENSCREAMER-RALLY\n\n"
-+                         "THE .CUE AND .BIN OF YOUR DISC\n\nOR A FOLDER SCREAMERRALLY\nWITH THE DISC'S DATA AND GFX IN IT.");
++        host_error(text, "NO GAME WAS FOUND ON THE SD CARD.\n\nPUT IN THE FOLDER\nSWITCH/OPENSCREAMER-RALLY\n\n"
++                         "THE .CUE AND .BIN OF YOUR DISC\n\nOR A FOLDER SCREAMERRALLY OR SCREAMER2\nWITH THE DISC'S DATA AND GFX IN IT.");
 +        return init_failed(NULL);
 +#endif
          host_error(text, "Game not found.\n\nPut the game's folder, the one with DATA and GFX, next to the program as "
@@ -1059,7 +1232,7 @@ index 54b2d5b..1a4aa70 100644
 +    /* 3Dfx is what this program is for; software.txt in its folder: the game's own drawing in
 +       65K colours, 256.txt: in 256 */
 +    if (vkshow_asked("cpu.txt")) { K->backend = OS_BACKEND_CPU; K->backend_cli = 1; }
-+    if (!K->both && K->game != OS_GAME_SCREAMER) {
++    if (K->game != OS_GAME_SCREAMER) {
 +        K->renderer = !vkshow_asked("software.txt") && !vkshow_asked("256.txt");
 +        K->colors = !vkshow_asked("256.txt");
 +    }
@@ -1068,6 +1241,12 @@ index 54b2d5b..1a4aa70 100644
      if (K->renderer) K->colors = 1;
      if (K->renderer && (!os_3dfx_available() || (K->game != 2 && K->game != OS_GAME_RALLY)))
          return init_failed("3Dfx needs Screamer 2 or Screamer Rally, on macOS\n");
++#ifdef __SWITCH__
++    if (K->both) return OS_INIT_READY;          /* (the one that is chosen is looked through then: os_select_game) */
++#endif
+     return game_check() ? OS_INIT_READY : init_failed(NULL);
+ }
+ 
 diff --git a/port/src/host/port.h b/port/src/host/port.h
 index 70d3da7..bdb1763 100644
 --- a/port/src/host/port.h
@@ -1173,7 +1352,7 @@ index d8b85df..73f36d7 100644
              continue;
          case SDL_CONTROLLERAXISMOTION:
 diff --git a/port/src/host/sdl/window.c b/port/src/host/sdl/window.c
-index 62a0de7..6c5ab61 100644
+index 62a0de7..592e0a7 100644
 --- a/port/src/host/sdl/window.c
 +++ b/port/src/host/sdl/window.c
 @@ -17,6 +17,7 @@
@@ -1195,7 +1374,7 @@ index 62a0de7..6c5ab61 100644
  int host_memory_mb(void)
  {
      const int megabytes = SDL_GetSystemRAM();
-@@ -75,11 +80,62 @@ void host_message(int error, const char *format, va_list values)
+@@ -75,11 +80,138 @@ void host_message(int error, const char *format, va_list values)
      (vfprintf)(error ? stderr : stdout, format, values);
  }
  
@@ -1248,6 +1427,82 @@ index 62a0de7..6c5ab61 100644
 +}
 +#endif
 +
++#ifdef __SWITCH__
++static void page_text(uint32_t *rgb, const char *text, int x, int y, int k, uint32_t colour)
++{
++    if (x < 0) x = (640 - ((int)strlen(text) * 6 - 1) * k) / 2;
++    for (; *text; text++, x += 6 * k) {
++        if (*text == ' ') continue;
++        const uint8_t *shape = notice_letter((unsigned char)*text);
++        for (int j = 0; j < 7 * k; j++)
++            for (int i = 0; i < 5 * k; i++)
++                if (shape[j / k] & 16 >> i / k && x + i >= 0 && x + i < 640 && y + j >= 0 && y + j < 480) rgb[(y + j) * 640 + x + i] = colour;
++    }
++}
++
++/* THE FIRST PAGE, where more games than one are there: which is to be played.  The cross or the
++   stick goes up and down, A (or +) takes, B leaves the program. */
++int host_choose(const char *const *names, int n, int at)
++{
++    enum { W = 640, H = 480 };
++    if (!host_window()) return -1;
++    uint32_t *back = (malloc)(2 * W * H * sizeof *back), *rgb = back + W * H;
++    if (!back) return -1;
++    for (int y = 0; y < H; y++)                 /* carbon fibre, darker to the foot */
++        for (int x = 0; x < W; x++) {
++            const int over = (x / 8 + y / 8) & 1, in = over ? x & 7 : y & 7;
++            const int v = (over ? 26 : 18) + (in < 4 ? in : 7 - in) * 3 - y * 10 / H;
++            back[y * W + x] = 0xff000000u | (uint32_t)v << 16 | (uint32_t)v << 8 | (uint32_t)(v + 3);
++        }
++    SDL_GameController *pad[8];
++    int pads = 0, took = -2, held = 0;
++    for (int i = 0; i < SDL_NumJoysticks() && pads < 8; i++)
++        if (SDL_IsGameController(i) && (pad[pads] = SDL_GameControllerOpen(i)) != NULL) pads++;
++    const uint32_t from = SDL_GetTicks();
++    while (took == -2) {
++        SDL_Event e;
++        while (took == -2 && SDL_PollEvent(&e)) {
++            int step = 0;
++            if (e.type == SDL_QUIT) { g_window_closed = 1; took = -1; }
++            else if (e.type == SDL_CONTROLLERDEVICEADDED) {     /* (one that comes later; one that is open already is only counted once more) */
++                if (pads < 8 && (pad[pads] = SDL_GameControllerOpen(e.cdevice.which)) != NULL) pads++;
++            } else if (e.type == SDL_CONTROLLERBUTTONDOWN) {
++                const int b = e.cbutton.button;
++                if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) step = -1;
++                if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) step = 1;
++                if (SDL_GetTicks() - from > 400) {              /* (the press that began or left something is not an answer) */
++                    if (b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_START) took = at;     /* the one marked A */
++                    if (b == SDL_CONTROLLER_BUTTON_A) took = -1;                                          /* the one marked B */
++                }
++            } else if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
++                const int way = e.caxis.value > 18000 ? 1 : e.caxis.value < -18000 ? -1 : e.caxis.value > -9000 && e.caxis.value < 9000 ? 0 : held;
++                if (way != held) step = way;
++                held = way;
++            }
++            at = (at + step + n) % n;
++        }
++        memcpy(rgb, back, W * H * sizeof *rgb);
++        page_text(rgb, "OPENSCREAMER", -1, 48, 6, 0xffe02818u);
++        page_text(rgb, "CHOOSE YOUR GAME", -1, 112, 2, 0xffb0b0b8u);
++        for (int i = 0; i < n; i++) {
++            const int y = 178 + i * 68;
++            if (i == at)
++                for (int j = y - 14; j < y + 42; j++)
++                    for (int x = 70; x < W - 70; x++) rgb[j * W + x] = j < y - 11 || j > y + 38 || x < 73 || x > W - 74 ? 0xffff5030u : 0xff701410u;
++            page_text(rgb, names[i], -1, y, 4, i == at ? 0xffffffffu : 0xff80808cu);
++        }
++        page_text(rgb, "A: START     B: LEAVE", -1, H - 74, 2, 0xffb0b0b8u);
++        page_text(rgb, "PASKALE84 + CLAUDE - THANKS TO ZER0ONE, ITSDANIK, OUNCEBREW", -1, H - 34, 1, 0xff70707cu);
++        vkshow_upload(rgb, W, H);
++        vkshow_present();
++        SDL_Delay(5);
++    }
++    for (int i = 0; i < pads; i++) SDL_GameControllerClose(pad[i]);
++    (free)(back);
++    return took;
++}
++#endif
++
  /* On the terminal; on Windows, where a program started from its icon has none, in a box too. */
  void host_error(const char *text, const char *window)
  {
@@ -1259,7 +1514,7 @@ index 62a0de7..6c5ab61 100644
      if (!os_console() && !(getenv)("SDL_VIDEODRIVER"))       /* (SDL's own variable, not an option of the program: a test's screen) */
          SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenScreamer", window ? window : text, NULL);
  #else
-@@ -121,6 +177,11 @@ static const uint8_t *notice_letter(int c)
+@@ -121,6 +253,11 @@ static const uint8_t *notice_letter(int c)
      if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
      if (c >= 'A' && c <= 'Z') return letter[c - 'A'];
      if (c >= '0' && c <= '9') return figure[c - '0'];
@@ -1271,7 +1526,7 @@ index 62a0de7..6c5ab61 100644
      return c == '.' ? dot : c == ',' ? comma : c == ':' ? colon : c == '(' ? open : c == ')' ? closed : none;
  }
  
-@@ -181,6 +242,26 @@ static void no_window(const char *what)
+@@ -181,6 +318,26 @@ static void no_window(const char *what)
  
  const char *host_system_dir(void) { return os_home_dir(); }
  
@@ -1298,7 +1553,7 @@ index 62a0de7..6c5ab61 100644
  int host_window(void)
  {
      SDL_Window *win = os_slot(0);
-@@ -261,14 +342,60 @@ int host_picture(int w, int h)
+@@ -261,14 +418,60 @@ int host_picture(int w, int h)
      os_slot_set(2, tex);
      return tex != NULL;
  }
@@ -1359,7 +1614,7 @@ index 62a0de7..6c5ab61 100644
      host_log_picture(rgb, width, rows);
  }
  
-@@ -295,11 +422,15 @@ static void wait_place(void)
+@@ -295,11 +498,15 @@ static void wait_place(void)
  
  void host_show(void)
  {
@@ -1376,7 +1631,7 @@ index 62a0de7..6c5ab61 100644
      host_log_shown();
      host_clock_shown();
      if (host_clock_ended()) {                    /* OS_CLOCK_END: as if the window were closed */
-@@ -312,7 +443,9 @@ void host_show(void)
+@@ -312,7 +519,9 @@ void host_show(void)
  
  int host_picture_place(int window[2], int picture[4])
  {
@@ -1387,7 +1642,7 @@ index 62a0de7..6c5ab61 100644
      SDL_Window *win = os_slot(0);
      SDL_Renderer *ren = os_slot(1);
      if (win && ren) {
-@@ -399,7 +532,11 @@ int host_gui_held(void)
+@@ -399,7 +608,11 @@ int host_gui_held(void)
  
  void host_mouse_capture(int on)
  {
@@ -1399,6 +1654,58 @@ index 62a0de7..6c5ab61 100644
  }
  
  /* the program with a window counts nothing a game's going on depends on */
+diff --git a/port/src/host/session.c b/port/src/host/session.c
+index c165a8b..49dbb39 100644
+--- a/port/src/host/session.c
++++ b/port/src/host/session.c
+@@ -42,6 +42,7 @@ typedef struct {
+     int              every, times, shown;       /* OS_RESTART */
+     int              frames;                    /* calls of session_frame so far */
+     uint64_t         ms;                        /* the clock at the picture before, where the caller tells no time */
++    int              chosen;                    /* Switch 2: the game last chosen on the first page */
+     int              music_told;                /* session_music_tell, in this start of the game: 1 + the choice it was told for; -1, due */
+     const char      *image;                     /* OS_IMAGE */
+     const char      *changes;                   /* OS_IMAGE_CHANGES */
+@@ -111,9 +112,39 @@ void session_music_tell(void)
+     host_notice(from == MUSIC_FROM_AUTO ? OS_NOTICE_FM_PLAYS : OS_NOTICE_NO_MUSIC);
+ }
+ 
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++/* Switch 2: the launcher's room is Screamer's, and needs its files; here a page of the host's own
++   chooses, with any two of the games.  0: left */
++static int choose(void)
++{
++    static const char *const names[4] = { "", "", "SCREAMER 2", "SCREAMER RALLY" };
++    const char *name[3];
++    int id[3], n = 0, at = 0;
++    for (int g = OS_GAME_SCREAMER2; g <= OS_GAME_RALLY; g++) if (os_game_available(g)) {
++        if (g == g_session->chosen) at = n;
++        id[n] = g; name[n++] = names[g];
++    }
++    for (;;) {
++        at = host_choose(name, n, at);
++        if (at < 0) return 0;
++        const int game = g_session->chosen = id[at], card = game != OS_GAME_SCREAMER;
++        printf("chosen: %s\n", names[game]);
++        if (!os_select_game(game)) continue;    /* (its files are not whole: that was said on the screen) */
++        setenv("OS_GAME_CHOSEN", "1", 1);
++        setenv("OS_RES", "high", 1);
++        os_select_renderer(card && !vkshow_asked("software.txt") && !vkshow_asked("256.txt"), card && !vkshow_asked("256.txt"));
++        return game;
++    }
++}
++#endif
++
+ static int start(int game)
+ {
+     session *s = g_session;
++#ifdef __SWITCH__
++    if (game == OS_ENGINE_LAUNCHER && !(game = choose())) return 0;
++#endif
+     const os_start how = { os_argc(), os_argv() };
+     s->engine = engine_of(game);
+     s->game = s->engine->start(&how);
 diff --git a/port/src/host/settings.c b/port/src/host/settings.c
 index 6a8114f..e3cec67 100644
 --- a/port/src/host/settings.c
@@ -2068,8 +2375,389 @@ index 0c5986d..4e6c84c 100644
   char path[1024],line[1000];
   snprintf(path,sizeof path,"%s/launcher.cfg",os_home_dir());
   FILE*f=fopen(path,"r");
+diff --git a/port/src/screamer2/routines/s2_routines.h b/port/src/screamer2/routines/s2_routines.h
+index e1b152d..e432ef7 100644
+--- a/port/src/screamer2/routines/s2_routines.h
++++ b/port/src/screamer2/routines/s2_routines.h
+@@ -317,7 +317,7 @@ static void FUN_00019aaa(int car, int side, int corner, uint32_t r3, float share
+ {
+     (void)r3;
+     if (U8(0x130d10) & 0x80) return;
+-    s2_knock_note(car, force);                   /* (the port's own: the controller's rumble, s2_feel_read) */
++    s2_knock_note(car, force, side, corner);                   /* (the port's own: the controller's rumble, s2_feel_read) */
+     const uint32_t count = (uint32_t)car + 0x1c + 4u * (uint32_t)side;
+     F32(count) = (float)((1.0 - share) * force / 20000.0f + F32(count));
+     if (I32(count) >= 0x3f800000) {
+diff --git a/port/src/screamer2/s2_draw.c b/port/src/screamer2/s2_draw.c
+index 5698a74..b951962 100644
+--- a/port/src/screamer2/s2_draw.c
++++ b/port/src/screamer2/s2_draw.c
+@@ -24,6 +24,7 @@
+ #include "common/scene.h"
+ #include "common/view.h"
+ #include "screamer2/s2_draw.h"
++#include "screamer2/s2_race_setup.h"
+ #include "screamer2/s2_race.h"
+ #include "screamer2/s2_sim.h"
+ #include "common/draw_order.h"
+@@ -482,7 +483,12 @@ void s2_render(const camera *cam, const sky *sk)
+         g_hide = g_s2_obj[s2_player()];                       /* (0x2b6b4: the car and its shadow are not in it) */
+         if (g_s2_shadow[0]) { shadow_z = g_s2_shadow[0]->z; g_s2_shadow[0]->z = -1.0e6f; }
+         g_mirror_pass = 1;
++        const float far_z = g_far_z;
++#ifdef __SWITCH__
++        if (far_z <= 0.0f && g_game_far > 0.0f) g_far_z = g_game_far;      /* (84 rows: no more is to be seen in it) */
++#endif
+         s2_render_view(&mc, sk, 200 * g_s);
++        g_far_z = far_z;
+         g_mirror_pass = 0;
+         g_s2_mirror_w = FB_W / 2; g_s2_mirror_h = g_vh;
+         for (int y = 0; y < g_s2_mirror_h && y < 100; y++)
+diff --git a/port/src/screamer2/s2_race.c b/port/src/screamer2/s2_race.c
+index 48383ce..3bba2c1 100644
+--- a/port/src/screamer2/s2_race.c
++++ b/port/src/screamer2/s2_race.c
+@@ -19,6 +19,8 @@
+ #include "host/host.h"
+ #include "host/port.h"
+ #include "host/settings.h"
++#include "host/clock.h"
++#include "common/maths.h"
+ #include "common/backdrop.h"
+ #include "common/draw.h"
+ #include "common/draw_frame.h"
+@@ -251,9 +253,62 @@ s2_camera_state g_s2_cam2_was, g_s2_cam2_is;          /* two players: the second
+ int g_s2_cam_car[2];                                  /* ... and the car each of the two follows */
+ static float g_s2_anim_was_t, g_s2_anim_is_t;         /* the animations' clock */
+ 
++#ifdef __SWITCH__
++/* the body on its springs shook at speed; what is drawn is averaged over three of the game's
++   frames (the game's own numbers are not touched) */
++static void s2_calm(int i)
++{
++    static float h[S2_CARS][3][2];
++    s2_car_state *c = &g_s2_is[i];
++    const float now[3] = { c->body_pitch, c->body_roll, (float)c->body_lift };
++    float out[3];
++    for (int k = 0; k < 3; k++) {
++        const float turn = k < 2 ? 6.2831853f : 0.0f, a = h[i][k][0], b = h[i][k][1];
++        const float da = turn ? remainderf(a - b, turn) : a - b, dn = turn ? remainderf(now[k] - b, turn) : now[k] - b;
++        out[k] = b + 0.25f * (da + dn);
++        h[i][k][0] = b;
++        h[i][k][1] = now[k];
++    }
++    c->body_pitch = out[0]; c->body_roll = out[1]; c->body_lift = (int)lroundf(out[2]);
++}
++
++/*
++ * LOOK AROUND with the right stick, as in Rally: down is behind, left and right the sides, up
++ * nothing; let go and the view is the road's again.  In the two views from behind the car, and in
++ * the picture alone: the game's own camera is not touched.
++ */
++static void s2_look_around(camera *view)
++{
++    static float turn;
++    static uint32_t before;
++    const uint32_t now = (uint32_t)host_ms();
++    float dt = (float)(now - before) / 1000.0f, x = 0.0f, y = 0.0f, want = 0.0f;
++    before = now;
++    if (dt > 0.1f) dt = 0.1f;
++    controls_right_stick(&x, &y);
++    if (x * x + y * y > 0.16f) {
++        if (fabsf(x) >= fabsf(y)) want = x > 0.0f ? 1.57079637f : -1.57079637f;
++        else if (y > 0.0f) want = 3.14159274f;
++    }
++    turn = remainderf(turn + remainderf(want - turn, 6.2831853f) * (1.0f - expf(-18.0f * dt)), 6.2831853f);
++    const int v = g_s2_cam_is.view;                        /* (3, 4: the views with the car in them) */
++    if (!g_s2_on || s2_two_players() || s2_replaying() || (s2_mode & 0x80) || (v != 3 && v != 4) || !g_s2_obj[s2_player()] || fabsf(turn) < 0.002f) return;
++    const scene_object *car = g_s2_obj[s2_player()];
++    const float dx = view->x - car->x, dy = view->y - car->y, c = cosf(-turn), s = sinf(-turn);
++    view->x = car->x + dx * c - dy * s;
++    view->y = car->y + dx * s + dy * c;
++    view->yaw -= turn;
++}
++#endif
++
+ void s2_race_read(void)
+ {
+-    for (int i = 0; i < g_s2_on; i++) { g_s2_was[i] = g_s2_is[i]; s2_car(i, &g_s2_is[i]); }
++    for (int i = 0; i < g_s2_on; i++) {
++        g_s2_was[i] = g_s2_is[i]; s2_car(i, &g_s2_is[i]);
++#ifdef __SWITCH__
++        s2_calm(i);
++#endif
++    }
+     g_s2_anim_was_t = g_s2_anim_is_t; g_s2_anim_is_t = s2_anim_phase();
+     {   /* the sparks and the obstacles, by the game's own record numbers */
+         s2_spark sp[S2_SPARKS]; s2_obstacle ob[S2_OBST];
+@@ -314,30 +369,55 @@ int g_s2_feel_finished;                   /* (Screamer 2: the player's car has f
+  *   grass    the heavy motor, by the wheels on it and the speed, shuddering with the place
+  *   a skid   the light motor, while the game's slip is under 0.93 (when its tyres smoke): more the
+  *            further under -- wheelspin off the line is one too
++ *   braking  both, lightly; and a tick at each gear
++ * A knock and the grass are felt in the hand of their side (Switch 2).
+  * Nothing in a replay, the attract race, the pause, or once the car has finished.
+  */
+ static void s2_rumble_step(float dt)
+ {
+     s2_feel f;
+     s2_feel_read(&f);
+-    float low = 0.0f, high = 0.0f;
++    static float kick_side[2] = { 1.0f, 1.0f };      /* the knock's share of each hand: left, right */
++    static int gear = -1;
+     rumble_fade(dt);
++    if (gear >= 0 && f.gear != gear) {               /* a tick at each gear */
++        if (g_kick.low <= 0.45f) kick_side[0] = kick_side[1] = 1.0f;
++        rumble_kick(0.45f, 0.3f, 0.07f);
++    }
++    gear = f.gear;
+     if (f.knock > 50.0f) {
+         const float k = f.knock / 3000.0f > 1.0f ? 1.0f : f.knock / 3000.0f;
++        const float other = f.flank ? 0.1f : 0.45f;  /* from the flank: nearly all on that hand */
++        if (0.2f + 0.8f * k >= g_kick.low) {
++            kick_side[0] = f.hand > 0 ? other : 1.0f;
++            kick_side[1] = f.hand < 0 ? other : 1.0f;
++        }
+         rumble_kick(0.2f + 0.8f * k, 0.2f + 0.5f * k, 0.05f + 0.15f * k);
+     }
+     float v = f.speed / 120.0f;
+     if (v > 1.0f) v = 1.0f;
+-    if (f.grass && v > 0.02f) {
+-        const float jolt = (float)(((f.x + f.y) >> 6) & 15) / 15.0f;
+-        low += (float)f.grass * 0.25f * v * (0.3f + 0.5f * jolt);
+-        high += (float)f.grass * 0.25f * v * 0.15f;
+-    }
++    float both_low = 0.0f, both_high = 0.0f;         /* felt alike in the two hands */
+     if (f.down && f.slip < 0.93f) {
+         const float s = (0.93f - f.slip) * 4.0f;
+-        high += 0.25f + 0.3f * (s > 1.0f ? 1.0f : s);
+-    }
+-    rumble_give(low, high);
++        both_high += 0.25f + 0.3f * (s > 1.0f ? 1.0f : s);
++    }
++    if (f.down && f.brake > 0.5f && v > 0.25f) {
++        const float b = f.brake > 1.0f ? 1.0f : f.brake;
++        both_low += 0.18f * b * v; both_high += 0.22f * b * v;
++    }
++    float low[2], high[2];
++    const float jolt = (float)(((f.x + f.y) >> 6) & 15) / 15.0f;
++    for (int h = 0; h < 2; h++) {
++        const float g = v > 0.02f ? (float)(h ? f.grass_right : f.grass_left) * 0.5f * v : 0.0f;
++        low[h] = both_low + g * (0.3f + 0.5f * jolt) + g_kick.low * kick_side[h];
++        high[h] = both_high + g * 0.15f + g_kick.high * kick_side[h];
++    }
++    const float strength = rumble_strength();
++    const float top_low = fmaxf(low[0], low[1]) * strength, top_high = fmaxf(high[0], high[1]) * strength;
++    g_rumble_low = top_low > 1.0f ? 1.0f : top_low;
++    g_rumble_high = top_high > 1.0f ? 1.0f : top_high;
++    const float left = low[0] + high[0], right = low[1] + high[1], most = fmaxf(left, right);
++    rumble_sides(most > 0.0f ? left / most : 1.0f, most > 0.0f ? right / most : 1.0f);
+     g_s2_feel_finished = f.finished;
+     if (getenv("OS_S2FEELLOG")) printf("feel knock %.0f slip %.3f speed %.1f down %d grass %d\n", (double)f.knock, (double)f.slip, (double)f.speed, f.down, f.grass);   /* a test */
+ }
+@@ -642,6 +722,9 @@ static int s2_race_turn(void)
+     if (g_anim_time >= 1.0f) g_anim_time -= 1.0f;
+     g_anim_clock = (int)(g_anim_time * 65535.0f);
+     mesh_animate_all(g_anim_clock);
++#ifdef __SWITCH__
++    if (!v->overhead) s2_look_around(&view);
++#endif
+     s2_render(&view, &run.sk);
+     /* (the picture's turns, s2_race.h: the bends' arrow is drawn between the two, so that it
+        is mirrored with the scene and stays at the top and upright) */
+diff --git a/port/src/screamer2/s2_race_setup.c b/port/src/screamer2/s2_race_setup.c
+index 19940c6..381a50f 100644
+--- a/port/src/screamer2/s2_race_setup.c
++++ b/port/src/screamer2/s2_race_setup.c
+@@ -29,6 +29,10 @@
+ #include "screamer2/s2_race_setup.h"
+ #include "screamer2/s2_sim.h"
+ 
++#ifdef __SWITCH__
++#include "host/switch2/vkshow.h"
++#endif
++
+ static scene sc;
+ 
+ /* 1: ready, with the lap's path in *road and the backdrop in *sk; 0: the track is not there */
+@@ -50,6 +54,10 @@ int s2_race_setup(const char *data, int track, path **road, sky *sk)
+        record's 0x130c54); ULTRA, the port's, goes on from its highest. */
+     const int menu_detail = s2_menu_detail();
+     if (!getenv("OS_DETAIL") && menu_detail >= 0 && !(menu_detail == 2 && g_detail == 3)) g_detail = menu_detail;
++#ifdef __SWITCH__
++    /* always ULTRA: the track to its end, as in the 65K version; near.txt in the folder: the game's own depth */
++    if (!getenv("OS_DETAIL") && !vkshow_asked("near.txt")) g_detail = 3;
++#endif
+     {
+         char set = getenv("OS_S2SET") ? getenv("OS_S2SET")[0] : g_detail > 0 ? 'H' : 'L';
+         snprintf(gfxdir, sizeof gfxdir, "build/dec/MAP%d%c%d1/MAP%d.MMP", track, set, g_s2_cond & 1, track);
+@@ -70,6 +78,7 @@ int s2_race_setup(const char *data, int track, path **road, sky *sk)
+         return 0;
+     }
+     g_far_z = 0.0f; g_drawdist = DRAWDIST_FAR;
++    g_game_far = (float)-td[0];
+     if (getenv("OS_DRAWDIST")) g_drawdist = (float)atof(getenv("OS_DRAWDIST"));
+     else if (g_detail != 3) {
+         g_far_z = (float)(int)((float)-td[0] * (g_detail == 2 ? 1.0f : 0.8f));
+diff --git a/port/src/screamer2/s2_sim.c b/port/src/screamer2/s2_sim.c
+index 0bc7594..79d6fe4 100644
+--- a/port/src/screamer2/s2_sim.c
++++ b/port/src/screamer2/s2_sim.c
+@@ -646,9 +646,11 @@ static int s2_load_again;
+ /* THE CONTROLLER'S RUMBLE (the port's own, as Screamer's: main.c s2_rumble_step): the hardest knock
+    the player's car has taken since it was last asked, from the game's one knock routine (0x19aaa) */
+ static float s2_knock_most;
+-static void s2_knock_note(int car, float force)
++static int s2_knock_hand, s2_knock_flank;   /* -1 left, 1 right; a knock from the flank */
++static void s2_knock_note(int car, float force, int side, int corner)
+ {
+-    if ((uint32_t)car == 0x119300u + (uint32_t)I32(0x11f0d0) * 0xcc0u && force > s2_knock_most) s2_knock_most = force;
++    if ((uint32_t)car != 0x119300u + (uint32_t)I32(0x11f0d0) * 0xcc0u || !(force > s2_knock_most)) return;
++    s2_knock_most = force; s2_knock_hand = corner >= 2 ? 1 : -1; s2_knock_flank = !(side & 1);
+ }
+ #include "screamer2/routines/s2_routines.h"                   /* (the game's routines, written by hand: docs/NOTES2.md S2-8) */
+ #ifdef S2_REFERENCE
+@@ -2562,6 +2564,9 @@ void s2_feel_read(s2_feel *f)
+     const uint32_t car = CAR(s2_player());
+     memset(f, 0, sizeof *f);
+     f->knock = s2_knock_most; s2_knock_most = 0.0f;
++    f->hand = s2_knock_hand; f->flank = s2_knock_flank;
++    f->brake = F32(car + 0x1e4) + F32(car + 0x1e8);      /* (0x1756f: the pedal, split front / rear) */
++    f->gear = I32(car + 0xc7c);
+     f->slip = F32(car + 0xc34);
+     f->speed = F32(car + 0x500);
+     f->x = I32(car + 0x4d8); f->y = I32(car + 0x4e0);
+@@ -2570,7 +2575,7 @@ void s2_feel_read(s2_feel *f)
+         if (!I32(car + 0x57c + (uint32_t)w * 0x70)) continue;
+         f->down++;
+         const int kind = I32(car + 0x5d0 + (uint32_t)w * 0x70);
+-        if (kind >= 0 && kind < 64 && (U32(0x11ce00u + (uint32_t)kind * 0x24u) & 3) == 2) f->grass++;
++        if (kind >= 0 && kind < 64 && (U32(0x11ce00u + (uint32_t)kind * 0x24u) & 3) == 2) { f->grass++; if (w >= 2) f->grass_right++; else f->grass_left++; }
+     }
+ }
+ /* the engine's constant in its code (0xb04a8; 0.008 in the program): 0x1f1ef writes 0.002, or 0.03
+diff --git a/port/src/screamer2/s2_sim.h b/port/src/screamer2/s2_sim.h
+index 79e7c11..2038357 100644
+--- a/port/src/screamer2/s2_sim.h
++++ b/port/src/screamer2/s2_sim.h
+@@ -146,7 +146,8 @@ int  s2_attack_plan(int track, int *team, int *model);   /* before the cars are
+ void s2_race_leave(void);                                /* as the race is left: the ghost kept, if it is to be */
+ int  s2_replay_offered(void);                             /* the end's screen has REPLAY (an arcade or league race, written down) */
+ void s2_replay_take(int on);                             /* REPLAY taken (1): the next start of this race is its replay */
+-typedef struct { float knock, slip, speed; int x, y, down, grass, finished; } s2_feel;
++typedef struct { float knock, slip, speed; int x, y, down, grass, finished;
++                 float brake; int gear, hand, flank, grass_left, grass_right; } s2_feel;
+ void s2_feel_read(s2_feel *f);                           /* the player's car, for the controller's rumble (main.c) */
+ int  s2_replaying(void);                                 /* this race is a replay (the mode's 0x100) */
+ void s2_replay_stop(void);                               /* ESC in a replay: its end */
+diff --git a/port/src/screamerrally/sr_draw_world.c b/port/src/screamerrally/sr_draw_world.c
+index a68b593..79243cb 100644
+--- a/port/src/screamerrally/sr_draw_world.c
++++ b/port/src/screamerrally/sr_draw_world.c
+@@ -23,14 +23,24 @@ typedef struct {
+     int id;
+     int tie;
+     int16_t weight;
++    int16_t near;       /* 0: not in the game's own picture, so behind all that is */
+ } sr_draw_entry;
+ 
+ static int sr_draw_order(const void *left, const void *right)
+ {
+     const sr_draw_entry *a = left, *b = right;
++    if (a->near != b->near) return a->near - b->near;
+     return a->weight == b->weight ? a->tie - b->tie : a->weight - b->weight;
+ }
+ 
++/* the cells between the eye and the far edge: `side` is half its width.  (57433 is the game's; 64 bits,
++ * for 140000 times a turn of 16384 is more than 32 hold) */
++static scene_axis view_axis(int eye, int64_t end, int64_t side, int along, int across)
++{
++    int64_t a = (end*along - side*across) >> 14, b = (end*along + side*across) >> 14;
++    return scan_axis(eye, (int)a, (int)b);
++}
++
+ void sr_draw_world(const camera *cam)
+ {
+     static sr_draw_entry entries[SCENE_MAX_OBJ + MAX_CARS];
+@@ -38,10 +48,31 @@ void sr_draw_world(const camera *cam)
+     draw_rotation camera_axes = rotation_make(angles), view = rotation_inverse(&camera_axes);
+     const int16_t *turn = turn_table[2047-angles[1]];
+     int far_z = g_rally_track_far, end = -far_z-4096;
+-    scene_axis xbounds=scan_axis((int)cam->x,(-57433*turn[1]+end*turn[0])>>14,(57433*turn[1]+end*turn[0])>>14);
+-    scene_axis zbounds=scan_axis((int)cam->y,(end*turn[1]+57433*turn[0])>>14,(end*turn[1]-57433*turn[0])>>14);
+     const uint8_t *cells;
+     int cell_count = scene_rally_visible_cells(g_scene,(int)cam->x,(int)cam->y,&cells), cell_index = 0;
++    /* Screamer 2 without a far plane (s2_race_setup.c).  What the game itself would draw -- its cell's
++       list, its own depth -- is drawn as the game does.  The rest of the view is painted before all of
++       it, so it can only fill what the game leaves empty: there is no depth test, and in one order with
++       the others a large piece far off would cover the road under the car. */
++    const int beyond = os_game() == 2 && g_far_z <= 0.0f && g_game_far > 0.0f && !g_mirror_pass;
++    const int own_far = beyond ? (int)g_game_far : far_z;
++    const int side = beyond ? far_z + far_z/4 : 57433;      /* (as wide as the view is that far off) */
++    scene_axis xbounds = view_axis((int)cam->x, end, side, turn[0], turn[1]), zbounds = view_axis((int)cam->y, end, side, turn[1], -turn[0]);
++    const scene_axis own_x = beyond ? view_axis((int)cam->x, -own_far-4096, 57433, turn[0], turn[1]) : xbounds;
++    const scene_axis own_z = beyond ? view_axis((int)cam->y, -own_far-4096, 57433, turn[1], -turn[0]) : zbounds;
++    if (beyond) {
++        /* (the bounds hold the far edge's two ends and a cell round the eye, not the view's sides,
++           so the game's own are kept whatever the further ones are) */
++        if (own_x.world_low < xbounds.world_low) xbounds.world_low = own_x.world_low;
++        if (own_x.world_high > xbounds.world_high) xbounds.world_high = own_x.world_high;
++        if (own_x.first_cell < xbounds.first_cell) xbounds.first_cell = own_x.first_cell;
++        if (own_x.last_cell > xbounds.last_cell) xbounds.last_cell = own_x.last_cell;
++        if (own_z.world_low < zbounds.world_low) zbounds.world_low = own_z.world_low;
++        if (own_z.world_high > zbounds.world_high) zbounds.world_high = own_z.world_high;
++        if (own_z.first_cell < zbounds.first_cell) zbounds.first_cell = own_z.first_cell;
++        if (own_z.last_cell > zbounds.last_cell) zbounds.last_cell = own_z.last_cell;
++    }
++    const uint64_t own_range = (uint64_t)(own_far+8192)*(own_far+8192)>>3;
+     uint64_t range = (uint64_t)(far_z+8192)*(far_z+8192)>>3;
+     int extent = rally_view_bottom();
+     int center = g_mirror_pass ? (int)(extent*.65) : g_rally_projection_centre;
+@@ -50,14 +81,16 @@ void sr_draw_world(const camera *cam)
+         int dynamic = id >= g_scene->count;
+         const scene_object *so = dynamic ? &g_car[id-g_scene->count] : &g_scene->obj[id];
+         if (!so->m || (dynamic ? so == g_hide || (g_hide && so->shadow_owner == g_hide) : !layer_wanted(so))) continue;
++        int own = 1;
+         if (!dynamic) {
+             int x = so->cell & 255, z = so->cell >> 8;
+             if (x<xbounds.first_cell || x>xbounds.last_cell || z<zbounds.first_cell || z>zbounds.last_cell) continue;
+             uint32_t code = (uint32_t)z<<16 | (unsigned)x;
+             if (cell_count) {
+                 while (cell_index<cell_count && scene_cell_word(cells+4*cell_index)<code) cell_index++;
+-                if (cell_index==cell_count || scene_cell_word(cells+4*cell_index)!=code) continue;
++                if (cell_index==cell_count || scene_cell_word(cells+4*cell_index)!=code) { if (!beyond) continue; own = 0; }
+             }
++            if (x<own_x.first_cell || x>own_x.last_cell || z<own_z.first_cell || z>own_z.last_cell) own = 0;
+         }
+         if (so->z <= -1.0e6f) continue;                 /* (Screamer 2: put away until it is wanted) */
+         scene_object shadow;
+@@ -67,9 +100,15 @@ void sr_draw_world(const camera *cam)
+         }
+         int dx = (int)so->x - (int)cam->x, dy = (int)so->y - (int)cam->y, dz = (int)so->z - (int)cam->z;
+         if (dynamic && !dynamic_in_bounds((int)so->x,(int)so->y,xbounds,zbounds)) continue;
++        if (((uint64_t)((int64_t)dx*dx)+(uint64_t)((int64_t)dy*dy)+(uint64_t)((int64_t)dz*dz))>>3 > UINT32_MAX) continue;   /* (more than the key holds: it would come out near) */
+         uint32_t units=scene_distance(dx,dy,dz);
+         const int delta[3] = {dx,dz,dy};
+         if (units>=range || !sphere_in_view(delta,&view,so->m->rally_scene_radius,far_z,g_s,g_mirror_pass,center>>1,extent>>1)) continue;
++        if (beyond) {
++            if (dynamic && !dynamic_in_bounds((int)so->x,(int)so->y,own_x,own_z)) own = 0;
++            if (units>=own_range || !sphere_in_view(delta,&view,so->m->rally_scene_radius,own_far,g_s,g_mirror_pass,center>>1,extent>>1)) own = 0;
++            if (!own && units < (UINT64_C(12288)*12288>>3)) continue;       /* (left out by the game and this near: hidden for a reason) */
++        }
+         /* The low word of the DOS sort key is the insertion offset. Within
+          * each cell layer 1 precedes layer 0. Dynamic effects follow scenery,
+          * then each driver's shadow is inserted just before its body. */
+@@ -83,7 +122,7 @@ void sr_draw_world(const camera *cam)
+         } else {
+             tie = so->cell*(2*SCENE_MAX_OBJ)+(1-so->layer)*SCENE_MAX_OBJ+id;
+         }
+-        entries[count++] = (sr_draw_entry){id,tie,scene_weight((uint32_t)units,so->m->rally_scene_bias,dynamic)};
++        entries[count++] = (sr_draw_entry){id,tie,scene_weight((uint32_t)units,so->m->rally_scene_bias,dynamic),(int16_t)own};
+     }
+     qsort(entries, (size_t)count, sizeof *entries, sr_draw_order);
+     for (int i = 0; i < count; ++i) {
 diff --git a/port/src/screamerrally/sr_race.c b/port/src/screamerrally/sr_race.c
-index 89f052a..f5653cf 100644
+index 89f052a..b1e74fd 100644
 --- a/port/src/screamerrally/sr_race.c
 +++ b/port/src/screamerrally/sr_race.c
 @@ -62,6 +62,7 @@
@@ -2107,7 +2795,7 @@ index 89f052a..f5653cf 100644
      g_rally_race_projection = r->original_projection;
      g_hide=r->drive_mode && (r->between?r->chase.previous_view:r->chase.view)==2 && !getenv("OS_RALLY_SHOT_CAMERA")?g_car+r->chase.trackside.followed:NULL;
      if(r->battle){
-@@ -1146,10 +1151,149 @@ static int sr_race_turn(sr_race *r)
+@@ -1146,10 +1151,132 @@ static int sr_race_turn(sr_race *r)
      return SR_GO;
  }
  
@@ -2117,23 +2805,6 @@ index 89f052a..f5653cf 100644
 + * in that side's, and in both a slide, hard braking, a landing and a tick at each gear.  rumble.txt
 + * in the program's folder: the strength in percent.  Nothing in replays, pauses or the demo.
 + */
-+#ifdef __SWITCH__
-+#include "host/switch2/vkshow.h"
-+static float sr_rumble_strength(void)
-+{
-+    static float strength=-1.f;
-+    if(strength<0.f){
-+        int a=100;
-+        FILE *f=fopen(VKSHOW_DIR "/rumble.txt","r");
-+        if(f){if(fscanf(f,"%d",&a)!=1)a=100;fclose(f);}
-+        strength=(float)(a<0?0:a>300?300:a)/100.f;
-+    }
-+    return strength;
-+}
-+#else
-+static float sr_rumble_strength(void){return 1.f;}
-+static void vkshow_rumble_sides(float left,float right){(void)left;(void)right;}
-+#endif
 +/* wheels 0, 1 are the left ones, 2, 3 the right */
 +static void sr_rumble(sr_race *r)
 +{
@@ -2210,12 +2881,12 @@ index 89f052a..f5653cf 100644
 +            low[h]=both_low+g*(.3f+.5f*jolt)+g_kick.low*kick_side[h];
 +            high[h]=both_high+g*.15f+g_kick.high*kick_side[h];
 +        }
-+        const float strength=sr_rumble_strength();
++        const float strength=rumble_strength();
 +        const float top_low=fmaxf(low[0],low[1])*strength,top_high=fmaxf(high[0],high[1])*strength;
 +        g_rumble_low=top_low>1.f?1.f:top_low;
 +        g_rumble_high=top_high>1.f?1.f:top_high;
 +        const float left=low[0]+high[0],right=low[1]+high[1],most=fmaxf(left,right);
-+        vkshow_rumble_sides(most>0.f?left/most:1.f,most>0.f?right/most:1.f);
++        rumble_sides(most>0.f?left/most:1.f,most>0.f?right/most:1.f);
 +    }
 +    if(!driving)gear=-1;
 +    rumble_show(driving);

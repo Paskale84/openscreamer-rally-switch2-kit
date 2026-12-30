@@ -1,13 +1,15 @@
 # OpenScreamer Rally for Nintendo Switch 2
 
-Patch and scripts to build *Screamer Rally* as Switch 2 homebrew for kaiHEN, from
+Patch and scripts to build *Screamer 2* and *Screamer Rally* as Switch 2 homebrew for kaiHEN, from
 [Zer0one's fork](https://github.com/Zer0one/openscreamer) of
 [OpenScreamer](https://github.com/ItsDanik/openscreamer).
-The game is drawn as its 3Dfx version, by the GPU through Vulkan.
+The games are drawn as their 3Dfx versions, by the GPU through Vulkan.
 
-Version 0.3.0, tested on real hardware: a steady 60 frames a second in races.
+Version 0.4.5, tested on real hardware: 60 frames a second in the races of both games.
 
+- **Two games in one program**: put both folders on the SD card and a menu asks which one to play
 - 3D drawn at 1280x960 and put together on the GPU, up to 60 frames a second
+- Screamer 2: the track is drawn further into the distance than in the original
 - Right stick: down looks behind, left and right to the sides
 - Controller vibration with sides: a knock on the right is felt in the right Joy-Con
 
@@ -21,13 +23,22 @@ If Docker requires root: `sudo bash build.sh`. The result is `out/openscreamer-r
 
 ## SD card
 
-The program goes in `/switch/openscreamer-rally/openscreamer-rally.nro`. Beside it, one of these:
+Everything goes in `/switch/openscreamer-rally/`:
 
-- **the image of your disc**, the `.cue` with its `.bin` files (or a `.chd`): nothing else is needed, music included;
-- **a folder** `screamerrally` with the disc's `DATA` and `GFX`, and optionally `music`
-  (`track_02.ogg`, `track_03.ogg` ... or `.mp3` / `.wav`).
+    /switch/openscreamer-rally/
+        openscreamer-rally.nro
+        screamer2/          Screamer 2: DATA, GFX, and optionally music
+        screamerrally/      Screamer Rally: DATA, GFX, and optionally music
 
-If the game is not found the program says so on the screen, and `openscreamer.log` lists what is in the folder.
+- **With both folders** the program starts with a menu that asks which game to play:
+  up and down to move, A to choose. Leaving a game goes back to this menu.
+- **With one folder only** that game starts at once, without the menu.
+
+`DATA` and `GFX` are the disc's. `music` holds `track_02.ogg`, `track_03.ogg` ... (or `.mp3` / `.wav`).
+Instead of a folder you can use **the image of your disc**, the `.cue` with its `.bin` files (or a `.chd`),
+put beside the program: nothing else is needed, music included.
+
+If no game is found the program says so on the screen, and `openscreamer.log` lists what is in the folder.
 
 ## Controls
 
@@ -49,10 +60,11 @@ A file with one of these names (empty, except `rumble.txt`) in the same folder c
 
 | File | Effect |
 |------|--------|
-| `software.txt` | the game's own drawing, 640x400 in 65K colours |
+| `software.txt` | the games' own drawing, 640x400 in 65K colours |
 | `256.txt` | the same in 256 colours |
 | `cpu.txt` | 3Dfx drawn by the CPU instead of the GPU |
 | `lores.txt` | the 3D at 640x480, the size of the original program |
+| `near.txt` | Screamer 2: the track drawn as far as the original does, instead of to its end |
 | `50fps.txt` | 50 frames a second, the speed of the original, instead of 60 |
 | `pixel.txt` | sharp pixels instead of a smoothed picture |
 | `novibra.txt` | no controller vibration |
